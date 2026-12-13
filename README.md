@@ -4,6 +4,20 @@ An LLM Flies X-Plane is an LLM-driven pilot for X-Plane 12 that handles radio
 work, taxi and pattern decisions, and high-level mission intent while a
 deterministic flight-control stack flies the airplane.
 
+![The AI Pilot Console just after landing at Whiteman (KWHP), with the radio exchange on the left and the action log on the right](docs/screenshots/tui-console.png)
+
+*The pilot console just after a closed-traffic circuit at Whiteman (KWHP).
+The radio pane shows the pilot catching a callsign mix-up before it accepts
+the takeoff clearance.*
+
+<p>
+  <img src="docs/screenshots/tui-view-pattern.png" width="49%" alt="Spatial view on downwind: a heading-up radar scope showing the pattern legs and the runway">
+  <img src="docs/screenshots/tui-view-approach.png" width="49%" alt="Spatial view on short final: a glidepath tunnel with lock brackets on the aim point and a side profile of the descent">
+</p>
+
+*Ctrl-V adds a spatial view that follows the phase of flight: a radar scope
+of the pattern on downwind (left), and a glidepath tunnel on final (right).*
+
 ## Concept
 
 The model never writes elevator, aileron, rudder, or throttle directly. A 10 Hz
