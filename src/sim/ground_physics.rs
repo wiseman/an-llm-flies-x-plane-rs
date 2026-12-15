@@ -98,6 +98,7 @@ mod tests {
 
     fn cmd() -> ActuatorCommands {
         ActuatorCommands {
+            axes: crate::core::profiles::AxisSet::ALL,
             aileron: 0.0,
             elevator: 0.0,
             rudder: 0.0,

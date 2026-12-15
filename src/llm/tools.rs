@@ -24,7 +24,7 @@ use crate::core::mission_manager::{
     ActiveClearance, ClearanceSource, MissionGoal, PilotCore, StatusSnapshot,
 };
 use crate::core::landing_rollout::{ArrivalPlan, ExitOption, LandingPlan};
-use crate::core::profiles::{GuidanceProfile, RunwayClearances, RunwayExitPlan, TakeoffRun, TaxiProfile};
+use crate::core::profiles::{GuidanceProfile, RunwayClearances, RunwayExitPlan, TaxiProfile};
 use crate::data::airspace_query::{self, AircraftSnapshot, AirspaceSource};
 use crate::data::parquet::{
     AIRPORTS_FILE, AIRSPACES_FILE, COMMS_FILE, HOLD_LINES_FILE, PARKING_SPOTS_FILE, RUNWAYS_FILE, TAXI_EDGES_FILE,
@@ -36,7 +36,7 @@ use crate::sim::datarefs::{
     COM1_FREQUENCY_HZ_833, COM2_FREQUENCY_HZ_833, FLAP_HANDLE_REQUEST_RATIO, LATITUDE_DEG,
     LONGITUDE_DEG, PARKING_BRAKE_RATIO,
 };
-use crate::sim::xplane_bridge::{geodetic_offset_ft, GeoReference};
+use crate::sim::xplane_bridge::{flap_ratio_to_setting, geodetic_offset_ft, GeoReference};
 use crate::types::{
     heading_to_vector, FlightPhase, Runway, StraightLeg, TrafficSide, Vec2, M_TO_FT, NM_TO_FT,
 };
@@ -142,6 +142,8 @@ pub trait ToolBridge: Send + Sync {
 }
 
 pub struct ToolContext {
+    /// Revision known to this conversation at delivery or last observation.
+    pub observed_revision: PLMutex<Option<u64>>,
     pub pilot: Arc<PLMutex<PilotCore>>,
     pub bridge: Option<Arc<dyn ToolBridge>>,
     pub config: Arc<PLMutex<ConfigBundle>>,
@@ -180,11 +182,76 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    pub fn observe_revision(&self) {
+        self.sync_revision(&self.pilot.lock());
+    }
+    /// `p` as it is now is what this conversation has seen.
+    fn sync_revision(&self, p: &PilotCore) {
+        *self.observed_revision.lock() = Some(p.supervisor.revision);
+    }
+    /// Change the pilot. Refused if the flight changed since this
+    /// conversation last looked; a change that goes through counts as
+    /// seen. An `Err` from `change` is the tool's reply, and leaves the
+    /// conversation's view where it was.
+    fn commit<T>(
+        &self,
+        change: impl FnOnce(&mut PilotCore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut p = self.pilot.lock();
+        self.check_revision(&p).map_err(|e| format!("error: {e}"))?;
+        let out = change(&mut p)?;
+        self.sync_revision(&p);
+        Ok(out)
+    }
+    fn check_revision(&self, p: &PilotCore) -> Result<()> {
+        anyhow::ensure!(
+            self.observed_revision
+                .lock()
+                .is_none_or(|r| r == p.supervisor.revision),
+            "flight authority or plan changed while reasoning; call get_status and reassess"
+        );
+        Ok(())
+    }
+    fn setting(&self, bridge: &Arc<dyn ToolBridge>, name: &str, value: f64) -> Result<()> {
+        let mut p = self.pilot.lock();
+        self.check_revision(&p)?;
+        p.supervisor.writable()?;
+        if name == FLAP_HANDLE_REQUEST_RATIO.name || name == PARKING_BRAKE_RATIO.name {
+            anyhow::ensure!(
+                !p.emergency_guidance_active(),
+                "emergency guidance owns aircraft configuration"
+            );
+        }
+        if name == PARKING_BRAKE_RATIO.name {
+            anyhow::ensure!(
+                p.supervisor.capabilities.ground
+                    && p.latest_snapshot.as_ref().is_some_and(|s| s.state.on_ground),
+                "parking brake requires ground authority"
+            );
+        }
+        if name == FLAP_HANDLE_REQUEST_RATIO.name {
+            anyhow::ensure!(p.supervisor.capabilities.flaps, "flaps unavailable");
+        }
+        if let Err(e) = bridge.write_dataref_values(&[(name.into(), value)]) {
+            p.supervisor.last_delivery = Some(format!("failed: {e}"));
+            return Err(e);
+        }
+        if name == PARKING_BRAKE_RATIO.name {
+            p.parking_brake.note_written(value);
+        }
+        if name == FLAP_HANDLE_REQUEST_RATIO.name {
+            p.flaps.note_written(flap_ratio_to_setting(value));
+        }
+        p.supervisor.last_delivery = Some(format!("sent {name}, awaiting observation"));
+        Ok(())
+    }
+
     pub fn new(
         pilot: Arc<PLMutex<PilotCore>>,
         config: ConfigBundle,
     ) -> Self {
         Self {
+            observed_revision: Default::default(),
             pilot,
             bridge: None,
             config: Arc::new(PLMutex::new(config)),
@@ -230,33 +297,31 @@ fn format_displaced(displaced: &[String]) -> String {
     }
 }
 
-/// Engage `profile`. `Ok` carries the " (displaced: …)" suffix for the
-/// tool result, `Err` the refusal as a tool error.
-fn engage(ctx: &ToolContext, profile: Box<dyn GuidanceProfile>) -> Result<String, String> {
-    let displaced = ctx
-        .pilot
-        .lock()
-        .engage_profile(profile)
-        .map_err(|e| format!("error: {e}"))?;
-    Ok(format_displaced(&displaced))
-}
-
-/// `engage` for a profile flown against a newly looked-up runway
-/// (`runway_config`): the runway becomes the pilot's reference only if
-/// the engage goes through.
-fn engage_on_runway(
+/// Ground routing can take several ticks. Recheck the observation and
+/// authority used to plan it before installing the route or runway.
+fn engage_ground(
     ctx: &ToolContext,
-    config: ConfigBundle,
+    proposal: Option<crate::core::supervisor::Proposal>,
+    config: Option<ConfigBundle>,
     profile: Box<dyn GuidanceProfile>,
 ) -> Result<String, String> {
-    let airport = config.airport.clone();
-    let displaced = ctx
-        .pilot
-        .lock()
-        .engage_profiles_with_config(config, vec![profile])
-        .map_err(|e| format!("error: {e}"))?;
-    ctx.config.lock().airport = airport;
-    Ok(format_displaced(&displaced))
+    ctx.commit(|p| {
+        let ticket = proposal.ok_or("error: missing ground observation")?;
+        let state = p.revalidate(ticket).map_err(|e| format!("error: {e}"))?;
+        if !state.on_ground {
+            return Err("error: ground maneuver requires weight on wheels".into());
+        }
+        let displaced = match config {
+            Some(config) => {
+                let d = p.engage_profiles_with_config(config, vec![profile])
+                    .map_err(|e| format!("error: {e}"))?;
+                ctx.config.lock().airport = p.config.airport.clone();
+                d
+            }
+            None => p.engage_profile(profile).map_err(|e| format!("error: {e}"))?,
+        };
+        Ok(format_displaced(&displaced))
+    })
 }
 
 /// Read the three fuel datarefs (`m_fuel_total`, `acf_m_fuel_tot`, engine-0
@@ -311,6 +376,16 @@ pub fn build_status_payload(
         None => (None, None, None),
     };
     let mut obj = json!({
+        "supervision":snapshot.supervision,
+        "goal":snapshot.mission_goal.as_ref().map(|m|json!({"kind":m.kind,"target":m.target,"notes":m.notes})),
+        "clearance_note":snapshot.active_clearance.as_ref().map(|c|json!({"text":c.text,"source":c.source.label(),"issued_at":c.issued_at.to_rfc3339()})),
+        "recent_events":snapshot.events.iter().rev().take(6).collect::<Vec<_>>(),
+        "traffic_coverage":"reported targets only; completeness unknown",
+        "reference_airport":snapshot.airport_ident,
+        "reference_runway":snapshot.runway_id,
+        "true_airspeed_kt":Value::Null,
+        "height_reference":"alt_agl_ft is above the reference field, radio_alt_ft is local",
+        "direction_reference":"true degrees",
         "t_sim": round_f64(state.t_sim, 2),
         "active_profiles": snapshot.active_profiles.clone(),
         "phase": snapshot.phase.map(|p| p.value().to_string()),
@@ -367,6 +442,9 @@ pub fn build_status_payload(
             obj.as_object_mut()
                 .unwrap()
                 .insert("engine_rpm".into(), json!(rpm.round() as i64));
+        }
+        if let Some(burning) = b.get_dataref_value(crate::sim::datarefs::ENGINE_BURNING_FUEL.name) {
+            obj["engine_burning_fuel"] = json!(burning >= 0.5);
         }
         if let Some(pb) = b.get_dataref_value(PARKING_BRAKE_RATIO.name) {
             let map = obj.as_object_mut().unwrap();
@@ -476,11 +554,7 @@ fn format_unique_crossings(crossings: &[String]) -> Option<String> {
 /// Set the parking brake now (the sim may be paused while the LLM
 /// thinks) and tell the pilot, which owns the setting.
 fn write_parking_brake(ctx: &ToolContext, bridge: &Arc<dyn ToolBridge>, ratio: f64) -> Result<(), String> {
-    bridge
-        .write_dataref_values(&[(PARKING_BRAKE_RATIO.name.to_string(), ratio)])
-        .map_err(|e| e.to_string())?;
-    ctx.pilot.lock().parking_brake.note_written(ratio);
-    Ok(())
+    ctx.setting(bridge,PARKING_BRAKE_RATIO.name,ratio).map_err(|e|e.to_string())
 }
 
 /// Release the parking brake if set. Returns `Some(prior_ratio)` when a
@@ -501,7 +575,20 @@ fn release_parking_brake_if_set(
 // ---------- individual tool handlers ----------
 
 pub fn tool_get_status(ctx: &ToolContext, _args: &Map<String, Value>) -> String {
+    status_json(ctx, StatusRecipient::Pilot)
+}
+
+enum StatusRecipient {
+    Pilot,
+    SimAtc,
+}
+
+fn status_json(ctx: &ToolContext, recipient: StatusRecipient) -> String {
     let mut pilot = ctx.pilot.lock();
+    // Only a snapshot delivered to the pilot can refresh its view of authority.
+    if matches!(recipient, StatusRecipient::Pilot) {
+        ctx.sync_revision(&pilot);
+    }
     let mut snap = pilot.latest_snapshot.clone();
     // The snapshot is from the last control tick, and the sim may be
     // paused while the LLM works: show the profile stack and plan as they
@@ -509,9 +596,18 @@ pub fn tool_get_status(ctx: &ToolContext, _args: &Map<String, Value>) -> String 
     let live_plan = pilot
         .profile_mut::<crate::core::plan_profile::PlanProfile>()
         .map(|p| p.status_json());
-    if let (Some(s), Some(plan)) = (snap.as_mut(), live_plan) {
-        s.active_profiles = pilot.list_profile_names();
-        s.plan_status = Some(plan);
+    if let Some(s) = snap.as_mut() {
+        s.supervision = pilot.supervisor.clone();
+        s.mission_goal = pilot.mission_goal.clone();
+        s.active_clearance = pilot.active_clearance.clone();
+        let profiles = pilot.list_profile_names();
+        if s.active_profiles != profiles {
+            s.phase = None;
+            s.transition_hint = None;
+            s.profile_mode_line_suffixes.clear();
+        }
+        s.active_profiles = profiles;
+        s.plan_status = live_plan;
     }
     drop(pilot);
     let bridge_ref: Option<&dyn ToolBridge> = ctx.bridge.as_deref();
@@ -852,9 +948,6 @@ pub fn query_runway_end(
     })
 }
 
-/// The tool config with `runway` at `airport_ident` as the reference
-/// runway, to build profiles against before `engage_on_runway` installs
-/// it in the pilot.
 /// Airport and runway data for plan resolution, from the apt.dat views.
 pub struct DuckAirports<'a> {
     pub ctx: &'a ToolContext,
@@ -943,7 +1036,6 @@ fn nearest_airport(ctx: &ToolContext, lat: f64, lon: f64) -> Result<String> {
 /// `fly(code)`: build or amend the plan from pilot-vocabulary Python.
 pub fn tool_fly(ctx: &ToolContext, args: &Map<String, Value>) -> String {
     use crate::core::plan_profile::PlanProfile;
-    use crate::plan::compile::RStepKind;
     let code = match arg_str(args, "code") {
         Ok(s) => s.to_string(),
         Err(e) => return format!("error: {e}"),
@@ -951,14 +1043,14 @@ pub fn tool_fly(ctx: &ToolContext, args: &Map<String, Value>) -> String {
     let Some(bridge) = ctx.bridge.clone() else {
         return "error: aircraft systems bridge unavailable".to_string();
     };
-    let (snapshot, plan_status, plan_airport) = {
+    let (snapshot, plan_status, plan_airport, proposal) = {
         let mut pilot = ctx.pilot.lock();
         let snap = pilot.latest_snapshot.clone();
         let (status, airport) = match pilot.profile_mut::<PlanProfile>() {
             Some(p) => (Some(p.status_json()), p.pattern_runway().map(|(a, _)| a)),
             None => (None, None),
         };
-        (snap, status, airport)
+        (snap, status, airport, pilot.proposal())
     };
     let Some(snapshot) = snapshot else {
         return "error: no aircraft state yet; call get_status first".to_string();
@@ -998,6 +1090,9 @@ pub fn tool_fly(ctx: &ToolContext, args: &Map<String, Value>) -> String {
         Err(e) => return format!("error: {e:#}"),
     };
 
+    if prepared.delta.is_empty() {
+        return format!("no changes; printed:\n{}", prepared.printed.trim_end());
+    }
     // go_around() needs a pattern in the air to go around from.
     if prepared.delta.go_around && ctx.pilot.lock().pattern_fly_mut().is_none() {
         return if landed(ctx) {
@@ -1005,29 +1100,6 @@ pub fn tool_fly(ctx: &ToolContext, args: &Map<String, Value>) -> String {
         } else {
             NO_PATTERN.to_string()
         };
-    }
-
-    // On the ground a plan can only start with the pattern (a takeoff
-    // into closed traffic) from a lined-up position.
-    let mut takeoff_run = None;
-    if state.on_ground {
-        if let Some(steps) = &prepared.delta.steps {
-            match steps.first().map(|s| &s.kind) {
-                Some(RStepKind::Pattern { pattern, .. }) | Some(RStepKind::Takeoff { pattern }) => {
-                    if let Some(msg) = parking_brake_refusal(ctx, "fly") {
-                        return msg;
-                    }
-                    match validate_takeoff_position(ctx, &pattern.frame, &pattern.spec.runway) {
-                        Ok(run) => takeoff_run = Some(run),
-                        Err(msg) => return msg,
-                    }
-                }
-                Some(_) => {
-                    return "error: on the ground, a plan can only start with takeoff(rwy) or join(p) (a takeoff into closed traffic) from the runway; taxi and line up with the ground tools first".to_string();
-                }
-                None => {}
-            }
-        }
     }
 
     let reference = prepared.delta.reference_pattern().map(|p| p.config.clone());
@@ -1045,6 +1117,9 @@ pub fn tool_fly(ctx: &ToolContext, args: &Map<String, Value>) -> String {
     if prepared.preview || args.get("preview").and_then(|v| v.as_bool()).unwrap_or(false) {
         let (profile, cfg, traffic, notes) = {
             let mut pilot = ctx.pilot.lock();
+            if let Err(e) = pilot.validate_departure(&state, &prepared.delta, parking_brake_ratio(ctx)) {
+                return format!("error: {e}");
+            }
             let cfg = reference.clone().unwrap_or_else(|| pilot.config.clone());
             let traffic = pilot.traffic.snapshot();
             let picture = crate::core::traffic::TrafficPicture::default();
@@ -1062,131 +1137,28 @@ pub fn tool_fly(ctx: &ToolContext, args: &Map<String, Value>) -> String {
         return out.join("\n");
     }
 
-    // Amend the plan being flown, checked and applied under one lock so a
-    // hand-off in between (touchdown) can't drop the change.
-    let mut delta = Some(prepared.delta);
-    let amended = {
-        let mut pilot = ctx.pilot.lock();
-        let notes = pilot.profile_mut::<PlanProfile>().map(|p| p.apply(delta.take().unwrap(), &state));
-        if notes.is_some() {
-            if let Some(cfg) = &reference {
-                if pilot.config.airport.runway.id != cfg.airport.runway.id
-                    || pilot.config.airport.airport != cfg.airport.airport
-                {
-                    pilot.set_reference_config(cfg.clone());
-                    ctx.config.lock().airport = cfg.airport.clone();
-                }
-            }
+    let committed = ctx.commit(|pilot| {
+        let result = pilot
+            .commit_plan(proposal.unwrap(), prepared.delta, parking_brake_ratio(ctx))
+            .map_err(|e| format!("error: {e}"))?;
+        if reference.is_some() {
+            ctx.config.lock().airport = pilot.config.airport.clone();
         }
-        notes
+        Ok(result)
+    });
+    let (displaced, notes) = match committed {
+        Ok(result) => result,
+        Err(e) => return e,
     };
-    let mut out = match (amended, delta) {
-        (Some(notes), _) => reply("plan amended:".to_string(), notes),
-        (None, Some(delta)) => {
-            let traffic = ctx.pilot.lock().traffic.clone();
-            let mut profile = PlanProfile::new(base.clone(), &state).with_traffic(traffic);
-            let notes = profile.apply(delta, &state);
-            let engaged = match reference {
-                Some(cfg) => engage_on_runway(ctx, cfg, Box::new(profile)),
-                None => engage(ctx, Box::new(profile)),
-            };
-            match engaged {
-                Ok(displaced) => reply(format!("plan engaged{displaced}:"), notes),
-                Err(e) => return e,
-            }
-        }
-        (None, None) => unreachable!("the delta is used only when a plan was amended"),
+    let mut out = match displaced {
+        None => reply("plan amended:".to_string(), notes),
+        Some(names) => reply(format!("plan engaged{}:", format_displaced(&names)), notes),
     };
     if let Some(d) = &ctx.demo {
         d.flew_a_plan();
     }
-    // The takeoff roll's status line tracks the runway ahead.
-    if let Some(run) = takeoff_run {
-        if let Some(pf) = ctx.pilot.lock().pattern_fly_mut() {
-            pf.takeoff_run = Some(run);
-        }
-    }
     out.extend(printed);
     out.join("\n")
-}
-
-/// Fast path brake check — returns an error string if the parking brake
-/// is set, so takeoff / pattern handlers can fail before the expensive
-/// runway-lookup round-trip. None means the brake is released or the
-/// dataref isn't available.
-fn parking_brake_refusal(ctx: &ToolContext, tool_name: &str) -> Option<String> {
-    let v = parking_brake_ratio(ctx)?;
-    if v >= 0.5 {
-        Some(format!(
-            "error: parking brake is SET (ratio={:.2}) — call set_parking_brake(engaged=False) first, then retry {}",
-            v, tool_name
-        ))
-    } else {
-        None
-    }
-}
-
-/// Takeoff-position gate for a `fly` plan that starts on the ground (a
-/// takeoff, or closed traffic), against the runway it takes off from:
-/// on the centerline, on the pavement, lined up, stopped, with enough
-/// runway ahead. Returns the run ahead on success.
-fn validate_takeoff_position(
-    ctx: &ToolContext,
-    runway_frame: &RunwayFrame,
-    runway_ident: &str,
-) -> Result<TakeoffRun, String> {
-    let pilot = ctx.pilot.lock();
-    let Some(snap) = pilot.latest_snapshot.as_ref() else {
-        return Err(
-            "error: no aircraft state yet — call get_status first so the control loop publishes a snapshot".to_string(),
-        );
-    };
-    let pos_rwy = runway_frame.to_runway_frame(snap.state.position_ft);
-    let along = pos_rwy.x;
-    let cross = pos_rwy.y;
-    let length = runway_frame.runway.length_ft;
-    let course = runway_frame.runway.course_deg;
-    let heading_err = crate::types::wrap_degrees_180(course - snap.state.heading_deg).abs();
-
-    if cross.abs() > 100.0 {
-        return Err(format!(
-            "error: aircraft is {:.0} ft off runway {} centerline (max 100 ft). Taxi onto the runway first — call engage_line_up runway={} to move into position.",
-            cross.abs(), runway_ident, runway_ident
-        ));
-    }
-    if along < -100.0 || along > length {
-        return Err(format!(
-            "error: aircraft is at along-track {:.0} ft on runway {} (runway extends 0..{:.0} ft). Position is not on the runway — use engage_taxi or engage_line_up to get here first.",
-            along, runway_ident, length
-        ));
-    }
-    if heading_err > 15.0 {
-        return Err(format!(
-            "error: aircraft heading {:.0}° is not aligned with runway {} course {:.0}° (Δ={:.0}° > 15°). Call engage_line_up runway={} and wait for it to finish before taking off.",
-            snap.state.heading_deg, runway_ident, course, heading_err, runway_ident
-        ));
-    }
-    if snap.state.gs_kt > 3.0 {
-        return Err(format!(
-            "error: aircraft moving at {:.1} kt — stop before taking off (usually means engage_line_up is still in progress)",
-            snap.state.gs_kt
-        ));
-    }
-    let start_along = along.max(0.0);
-    let usable = length - start_along;
-    // Below this there's no realistic chance of reaching Vr with margin;
-    // refuse rather than let the profile roll off the end. 1000 ft is a
-    // generous C172-at-sea-level floor; density-altitude-aware limit is
-    // a follow-up.
-    const MIN_USABLE_LENGTH_FT: f64 = 1000.0;
-    if usable < MIN_USABLE_LENGTH_FT {
-        return Err(format!(
-            "error: only {:.0} ft of runway {} available from current position (min {:.0} ft). \
-             Not enough room to accelerate to Vr. Taxi back to a position with more runway ahead.",
-            usable, runway_ident, MIN_USABLE_LENGTH_FT
-        ));
-    }
-    Ok(TakeoffRun { start_along_ft: start_along, usable_length_ft: usable })
 }
 
 // ---------- dead-stick (engine-out) landing tools ----------
@@ -1286,22 +1258,31 @@ pub fn tool_find_dead_stick_candidates(ctx: &ToolContext, args: &Map<String, Val
     let guard = ctx.runway_conn.lock().unwrap();
     let conn = guard.as_ref().unwrap();
 
+    // In flight use height above each candidate, since terrain height
+    // under the aircraft can differ from the destination elevation.
+    let msl = ctx
+        .pilot
+        .lock()
+        .latest_snapshot
+        .as_ref()
+        .filter(|s| !s.state.on_ground)
+        .map(|s| s.state.alt_msl_ft);
     // Filter out closed and absurdly short runways. Both runway ends
     // are unioned so the LLM sees each landable direction independently.
     let sql = format!("\
         WITH params AS ( \
             SELECT ?::DOUBLE AS lat, ?::DOUBLE AS lon, \
-                   ?::DOUBLE AS alt_agl, ?::DOUBLE AS glide_ratio \
+                   ?::DOUBLE AS alt_agl, ?::DOUBLE AS glide_ratio, ?::DOUBLE AS msl \
         ), \
         runway_ends AS ( \
             SELECT airport_ident, le_ident AS rwy_ident, \
                    le_latitude_deg AS thr_lat, le_longitude_deg AS thr_lon, \
-                   le_heading_degT AS course_deg, length_ft, surface \
+                   le_heading_degT AS course_deg, length_ft, surface, le_elevation_ft AS elev \
             FROM runways WHERE closed = 0 AND length_ft >= {min_len} \
               AND le_latitude_deg IS NOT NULL AND le_longitude_deg IS NOT NULL \
             UNION ALL \
             SELECT airport_ident, he_ident, he_latitude_deg, he_longitude_deg, \
-                   he_heading_degT, length_ft, surface \
+                   he_heading_degT, length_ft, surface, he_elevation_ft \
             FROM runways WHERE closed = 0 AND length_ft >= {min_len} \
               AND he_latitude_deg IS NOT NULL AND he_longitude_deg IS NOT NULL \
         ), \
@@ -1312,7 +1293,7 @@ pub fn tool_find_dead_stick_candidates(ctx: &ToolContext, args: &Map<String, Val
                        COS(RADIANS(p.lat)) * COS(RADIANS(re.thr_lat)) * \
                          POWER(SIN(RADIANS((re.thr_lon - p.lon)/2)), 2) \
                    )) AS dist_nm, \
-                   (p.alt_agl * p.glide_ratio / {ft_per_nm}) AS reach_nm \
+                   (COALESCE(p.msl - re.elev,p.alt_agl) * p.glide_ratio / {ft_per_nm}) AS reach_nm \
             FROM runway_ends re CROSS JOIN params p \
         ) \
         SELECT airport_ident, rwy_ident, course_deg, length_ft, COALESCE(surface, '') AS surface, \
@@ -1329,7 +1310,7 @@ pub fn tool_find_dead_stick_candidates(ctx: &ToolContext, args: &Map<String, Val
         Err(e) => return format!("error: {}", e),
     };
     let mut rows = match stmt
-        .query(duckdb::params![lat, lon, alt_agl_ft, glide_ratio, max_candidates])
+        .query(duckdb::params![lat, lon, alt_agl_ft, glide_ratio, msl, max_candidates])
     {
         Ok(r) => r,
         Err(e) => return format!("error: {}", e),
@@ -1441,12 +1422,9 @@ pub fn tool_engage_dead_stick_landing(ctx: &ToolContext, args: &Map<String, Valu
         return format!("error: invalid side {side_arg:?}; expected 'left' or 'right'");
     };
 
-    // Snapshot + glide_ratio in one pass each so the on-ground / reach
-    // checks don't reacquire locks they already held.
-    let (snap_opt, glide_ratio) = {
-        let snap_opt = ctx.pilot.lock().latest_snapshot.clone();
-        let glide_ratio = ctx.config.lock().performance.glide_ratio.max(1.0);
-        (snap_opt, glide_ratio)
+    let (snap_opt, proposal) = {
+        let p = ctx.pilot.lock();
+        (p.latest_snapshot.clone(), p.proposal())
     };
     let Some(snap) = snap_opt else {
         return "error: no aircraft state yet — call get_status first so the control loop publishes a snapshot".to_string();
@@ -1460,39 +1438,67 @@ pub fn tool_engage_dead_stick_landing(ctx: &ToolContext, args: &Map<String, Valu
         Err(e) => return format!("error: {}", e),
     };
 
-    // Reach validation: refuse runways that aren't physically makeable
-    // in the still-air glide.
-    let alt_agl_ft = snap.state.alt_agl_ft.max(0.0);
-    let reach_ft = alt_agl_ft * glide_ratio;
-    let dist_ft = (snap.state.position_ft - config.airport.runway.threshold_ft).length();
-    let reach_nm = reach_ft / NM_TO_FT;
-    let dist_nm = dist_ft / NM_TO_FT;
+    use crate::core::dead_stick_profile::{candidate_state, forecast, DeadStickLandingProfile};
+    let state = candidate_state(&config, &snap.state);
+    let glide_ratio = config.performance.glide_ratio.max(1.);
+    let reach_ft = state.alt_agl_ft * glide_ratio;
+    let dist_ft = state
+        .position_ft
+        .distance_to(config.airport.runway.threshold_ft);
     if dist_ft > reach_ft * REACH_BUFFER_FACTOR {
+        return format!("error: runway {airport}/{runway_ident} not reachable in glide (direct {:.1} NM, nominal range {:.1} NM)",dist_ft/NM_TO_FT,reach_ft/NM_TO_FT);
+    }
+    let Some(predicted) = forecast(&config, &state) else {
+        return "error: no predicted touchdown within 900 s; unassessed".into();
+    };
+    let mut assessment = format!(
+        "still-air simulation: touchdown {:+.0} ft from threshold, {:+.0} ft lateral, {:.0} fpm in {:.0}s; no terrain or wind assessment",
+        predicted.along_ft, predicted.lateral_ft, predicted.impact_fpm, predicted.elapsed_s
+    );
+    if let Some(along) = predicted.without_slip_along_ft {
+        let runway = &config.airport.runway;
+        let remaining = runway.length_ft - runway.displaced_threshold_ft - along;
+        assessment.push_str(&format!(
+            ". Slip effectiveness uncertain. Without slip, simulated touchdown {along:+.0} ft from threshold ({remaining:.0} ft remaining before rollout)"
+        ));
+    }
+    if !predicted.on_pavement || predicted.impact_fpm < -1500. || predicted.along_ft < 0. {
         return format!(
-            "error: runway {}/{} not reachable in glide (need {:.1} NM, have {:.1} NM at AGL={:.0}ft, glide_ratio={:.1}). Pick a closer candidate from find_dead_stick_candidates.",
-            airport, runway_ident, dist_nm, reach_nm, alt_agl_ft, glide_ratio
+            "error: landing forecast outside limits; {assessment}; assess another entry or runway"
         );
     }
-
-    let profile = crate::core::dead_stick_profile::DeadStickLandingProfile::new(
-        config.clone(),
-        RunwayFrame::new(config.airport.runway.clone()),
-        &snap.state,
-    );
-    let entry_phase = profile.phase;
-    let displaced = match engage_on_runway(ctx, config, Box::new(profile)) {
-        Ok(d) => d,
-        Err(e) => return e,
-    };
-    format!(
-        "engaged dead_stick_landing {} runway {} (entry phase {}; reach {:.1}/{:.1} NM){}",
-        airport,
-        runway_ident,
-        entry_phase.value(),
-        dist_nm,
-        reach_nm,
-        displaced
-    )
+    if args.get("preview").and_then(Value::as_bool) == Some(true) {
+        return format!("preview only; {assessment}");
+    }
+    ctx.commit(|p| {
+        let current = p
+            .revalidate(proposal.unwrap())
+            .map(|s| candidate_state(&config, &s))
+            .map_err(|e| format!("error: {e}"))?;
+        if current.position_ft.distance_to(state.position_ft) > 150.
+            || (current.alt_agl_ft - state.alt_agl_ft).abs() > 30.
+        {
+            return Err("error: aircraft moved since the glide forecast; reassess".into());
+        }
+        let profile = DeadStickLandingProfile::new(
+            config.clone(),
+            RunwayFrame::new(config.airport.runway.clone()),
+            &current,
+        );
+        let phase = profile.phase;
+        let displaced = p
+            .engage_profiles_with_config(config, vec![Box::new(profile)])
+            .map(|d| format_displaced(&d))
+            .map_err(|e| format!("error: {e}"))?;
+        ctx.config.lock().airport = p.config.airport.clone();
+        p.supervisor.decision_due_s = None;
+        p.supervisor.intervention = Some(format!(
+            "emergency landing active: {airport} {runway_ident}"
+        ));
+        p.supervisor.pending.clear();
+        Ok(format!("engaged dead_stick_landing {airport} runway {runway_ident} (entry phase {}; {assessment}){displaced}",phase.value()))
+    })
+    .unwrap_or_else(|e| e)
 }
 
 pub fn tool_takeoff_checklist(ctx: &ToolContext, _args: &Map<String, Value>) -> String {
@@ -1611,12 +1617,14 @@ pub fn tool_disengage_profile(ctx: &ToolContext, args: &Map<String, Value>) -> S
         Ok(s) => s.to_string(),
         Err(e) => return format!("error: {}", e),
     };
-    let mut pilot = ctx.pilot.lock();
-    let added = match pilot.disengage_profile(&name) {
-        Ok(a) => a,
-        Err(e) => return format!("error: {e}"),
+    let (added, gone) = match ctx.commit(|pilot| {
+        let added = pilot.disengage_profile(&name).map_err(|e| format!("error: {e}"))?;
+        Ok((added, !pilot.has_profile(&name)))
+    }) {
+        Ok(r) => r,
+        Err(e) => return e,
     };
-    if added.is_empty() && !pilot.has_profile(&name) {
+    if added.is_empty() && gone {
         return format!("no profile named {:?} was active", name);
     }
     format!(
@@ -1657,7 +1665,7 @@ pub fn tool_tune_radio(ctx: &ToolContext, args: &Map<String, Value>) -> String {
         Err(e) => return format!("error: {}", e),
     };
     let freq_khz = (freq * 1000.0).round() as i64;
-    if let Err(e) = bridge.write_dataref_values(&[(dref.to_string(), freq_khz as f64)]) {
+    if let Err(e) = ctx.setting(bridge, dref, freq_khz as f64) {
         return format!("error: {}", e);
     }
     if let Some(bus) = &ctx.bus {
@@ -1669,35 +1677,44 @@ pub fn tool_tune_radio(ctx: &ToolContext, args: &Map<String, Value>) -> String {
     )
 }
 
-/// ATC cleared a runway crossing: let the active taxi (and any planned
-/// taxi to parking) continue across it.
+/// Consume one confirmation for one crossing on the installed route.
 pub fn tool_cross_runway(ctx: &ToolContext, args: &Map<String, Value>) -> String {
     let runway = match arg_str(args, "runway_ident") {
         Ok(s) => s.to_string(),
         Err(e) => return format!("error: {}", e),
     };
-    let mut pilot = ctx.pilot.lock();
-    let mut cleared = pilot.profile_mut::<TaxiProfile>().map(|t| t.clear_crossing(&runway)).unwrap_or(0);
-    if let Some(holder) = pilot.landing_plan_mut() {
-        for a in holder.arrivals_mut() {
-            cleared += a.taxi.clear_crossing(&runway);
+    ctx.commit(|pilot| {
+        let now = pilot.latest_snapshot.as_ref().map_or(0., |s| s.state.t_sim);
+        pilot
+            .supervisor
+            .check_grant(&format!("cross:{runway}"), now)
+            .map_err(|e| format!("error: {e}"))?;
+        let mut cleared = pilot.profile_mut::<TaxiProfile>().map(|t| t.clear_crossing(&runway)).unwrap_or(0);
+        if let Some(holder) = pilot.landing_plan_mut() {
+            for a in holder.arrivals_mut() {
+                if cleared == 0 {
+                    cleared += a.taxi.clear_crossing(&runway);
+                }
+            }
         }
-    }
-    if cleared == 0 {
-        let along = pilot.profile_mut::<TaxiProfile>().is_some_and(|t| t.uncleared_along(&runway).is_some())
-            || pilot
-                .landing_plan_mut()
-                .is_some_and(|h| h.arrivals_mut().iter().any(|a| a.taxi.uncleared_along(&runway).is_some()));
-        if along {
-            return format!(
-                "error: the route taxis along runway {runway}, not just across it, and a crossing clearance doesn't cover that; nothing changed. Ask Ground for a route that crosses it, or, if cleared onto the runway ('taxi via runway {runway}'), engage the taxi again with {runway} in via_taxiways"
-            );
+        if cleared == 0 {
+            let along = pilot.profile_mut::<TaxiProfile>().is_some_and(|t| t.uncleared_along(&runway).is_some())
+                || pilot
+                    .landing_plan_mut()
+                    .is_some_and(|h| h.arrivals_mut().iter().any(|a| a.taxi.uncleared_along(&runway).is_some()));
+            if along {
+                return Err(format!(
+                    "error: the route taxis along runway {runway}, not just across it, and a crossing clearance doesn't cover that; nothing changed. Ask Ground for a route that crosses it, or, if cleared onto the runway ('taxi via runway {runway}'), engage the taxi again with {runway} in via_taxiways"
+                ));
+            }
+            return Err(format!(
+                "error: no uncleared crossing of runway {runway} on the active or planned taxi route; nothing changed"
+            ));
         }
-        return format!(
-            "error: no uncleared crossing of runway {runway} on the active or planned taxi route; nothing changed"
-        );
-    }
-    format!("cleared to cross runway {runway}: the taxi continues across it")
+        pilot.supervisor.revise();
+        Ok(format!("cleared to cross runway {runway}: the taxi continues across it"))
+    })
+    .unwrap_or_else(|e| e)
 }
 
 pub fn tool_set_parking_brake(ctx: &ToolContext, args: &Map<String, Value>) -> String {
@@ -1711,7 +1728,11 @@ pub fn tool_set_parking_brake(ctx: &ToolContext, args: &Map<String, Value>) -> S
     if let Err(e) = write_parking_brake(ctx, bridge, if engaged { 1.0 } else { 0.0 }) {
         return format!("error: {}", e);
     }
-    if engaged { "parking brake engaged".to_string() } else { "parking brake released".to_string() }
+    if engaged {
+        "parking brake engagement requested".to_string()
+    } else {
+        "parking brake release requested".to_string()
+    }
 }
 
 const VALID_FLAP_SETTINGS: [i32; 4] = [0, 10, 20, 30];
@@ -1732,17 +1753,16 @@ pub fn tool_set_flaps(ctx: &ToolContext, args: &Map<String, Value>) -> String {
         );
     }
     let ratio = degrees as f64 / 30.0;
-    if let Err(e) = bridge.write_dataref_values(&[(FLAP_HANDLE_REQUEST_RATIO.name.to_string(), ratio)]) {
+    if let Err(e) = ctx.setting(bridge, FLAP_HANDLE_REQUEST_RATIO.name, ratio) {
         return format!("error: {}", e);
     }
     let mut pilot = ctx.pilot.lock();
-    pilot.flaps.note_written(degrees);
     let warning = if pilot.pattern_fly_mut().is_some() {
         " (note: the pattern manages flaps per phase — it will set them again at its next flap change)"
     } else {
         ""
     };
-    format!("flaps set to {}°{}", degrees, warning)
+    format!("flaps requested {}°{}", degrees, warning)
 }
 
 pub fn tool_broadcast_on_radio(ctx: &ToolContext, args: &Map<String, Value>) -> String {
@@ -1783,7 +1803,7 @@ pub fn tool_broadcast_on_radio(ctx: &ToolContext, args: &Map<String, Value>) -> 
         atc.hear(crate::llm::sim_atc::RadioCall {
             freq_mhz,
             message: message.clone(),
-            status_json: tool_get_status(ctx, &Map::new()),
+            status_json: status_json(ctx, StatusRecipient::SimAtc),
         });
     }
     format!("broadcast on {}: {}", radio, message)
@@ -1814,29 +1834,6 @@ pub struct TaxiLegsPlan {
     /// Whether each leg is runway pavement (false for a pullout).
     pub on_runway: Vec<bool>,
     pub pullout_ft: Option<f64>,
-}
-
-/// What the taxi may do on this route's runways without a further
-/// clearance: cross those ATC cleared it to cross, taxi along those its
-/// route clearance names (`via_runways`), and leave the one it's on when
-/// the route starts on runway pavement (that's neither a crossing nor a
-/// taxi on someone else's runway).
-fn runway_clearances(
-    zones: &[String],
-    start_on_runway: bool,
-    cross_runways: &[String],
-    via_runways: &[String],
-) -> RunwayClearances {
-    let mut out = RunwayClearances { cross: cross_runways.to_vec(), along: via_runways.to_vec() };
-    if start_on_runway {
-        // The first leg or two (after a pullout) is the runway underfoot.
-        if let Some(z) = zones.iter().take(2).find(|z| !crate::core::profiles::runways_in_zone(z).is_empty()) {
-            let underfoot = crate::core::profiles::runways_in_zone(z);
-            out.cross.extend(underfoot.iter().cloned());
-            out.along.extend(underfoot);
-        }
-    }
-    out
 }
 
 pub fn build_taxi_legs_with_pullout(
@@ -1878,6 +1875,7 @@ pub fn build_taxi_legs_with_pullout(
 }
 
 pub fn tool_engage_line_up(ctx: &ToolContext, args: &Map<String, Value>) -> String {
+    let proposal = ctx.pilot.lock().proposal();
     let bridge = match ctx.bridge.as_ref() {
         Some(b) => b.clone(),
         None => return "error: aircraft systems bridge unavailable; engage_line_up needs the georef".to_string(),
@@ -2041,7 +2039,7 @@ pub fn tool_engage_line_up(ctx: &ToolContext, args: &Map<String, Value>) -> Stri
     let names = vec!["(entering runway)".to_string(), format!("rwy {}", runway)];
 
     let profile = Box::new(TaxiProfile::new_line_up(legs_ft, names));
-    let displaced = match engage_on_runway(ctx, config, profile) {
+    let displaced = match engage_ground(ctx, proposal, Some(config), profile) {
         Ok(d) => d,
         Err(e) => return e,
     };
@@ -2099,6 +2097,7 @@ fn format_runway_taxi_plan_error(e: impl std::fmt::Display) -> String {
 }
 
 pub fn tool_engage_taxi(ctx: &ToolContext, args: &Map<String, Value>) -> String {
+    let proposal = ctx.pilot.lock().proposal();
     let bridge = match ctx.bridge.as_ref() {
         Some(b) => b.clone(),
         None => {
@@ -2114,7 +2113,6 @@ pub fn tool_engage_taxi(ctx: &ToolContext, args: &Map<String, Value>) -> String 
         Err(e) => return format!("error: {}", e),
     };
     let via_taxiways = arg_string_array(args, "via_taxiways");
-    let cross_runways = arg_string_array(args, "cross_runways");
     let intersection = args
         .get("intersection")
         .and_then(|v| v.as_str())
@@ -2134,7 +2132,7 @@ pub fn tool_engage_taxi(ctx: &ToolContext, args: &Map<String, Value>) -> String 
         None => TaxiDestination::Runway(&destination_runway),
     });
     let start = TaxiStart { lat: start_lat, lon: start_lon, heading_deg: aircraft_heading_deg };
-    let PlannedTaxi { plan, face_toward_latlon, on_runway, via_runways, .. } = {
+    let PlannedTaxi { plan, face_toward_latlon, start_runway, via_runways, .. } = {
         let guard = ctx.runway_conn.lock().unwrap();
         let conn = guard.as_ref().unwrap();
         match taxi_graph(ctx, conn, &airport)
@@ -2188,13 +2186,16 @@ pub fn tool_engage_taxi(ctx: &ToolContext, args: &Map<String, Value>) -> String 
     }
     let pose_appended = final_pose.is_some();
     let leg_count = legs_ft.len();
-    let clearances = runway_clearances(&zones, on_runway, &cross_runways, &via_runways);
+    let clearances = RunwayClearances {
+        exit: start_runway.map(|ends| (usize::from(pullout_ft.is_some()), ends)),
+        along: via_runways,
+    };
     let mut profile = TaxiProfile::new(legs_ft, names).with_runway_holds(&zones, &legs_on_runway, &clearances);
     let crossing_note = crossing_note(&profile);
     if let Some(pose) = final_pose {
         profile = profile.with_final_pose(pose);
     }
-    let displaced = match engage(ctx, Box::new(profile)) {
+    let displaced = match engage_ground(ctx, proposal, None, Box::new(profile)) {
         Ok(d) => d,
         Err(e) => return e,
     };
@@ -2343,6 +2344,7 @@ pub fn tool_plan_park_route(ctx: &ToolContext, args: &Map<String, Value>) -> Str
 }
 
 pub fn tool_engage_park(ctx: &ToolContext, args: &Map<String, Value>) -> String {
+    let proposal = ctx.pilot.lock().proposal();
     // Already taxiing there (e.g. the arrival taxi from plan_arrival)?
     // Re-planning would just restart the same route, so leave it be.
     if let Ok(requested) = arg_str(args, "parking_name") {
@@ -2379,7 +2381,6 @@ pub fn tool_engage_park(ctx: &ToolContext, args: &Map<String, Value>) -> String 
         Err(e) => return format!("error: {}", e),
     };
     let via_taxiways = arg_string_array(args, "via_taxiways");
-    let cross_runways = arg_string_array(args, "cross_runways");
     let (start_lat, start_lon) = match resolve_engage_start_latlon(ctx, args) {
         Ok(v) => v,
         Err(e) => return format!("error: {}", e),
@@ -2390,7 +2391,6 @@ pub fn tool_engage_park(ctx: &ToolContext, args: &Map<String, Value>) -> String 
         &airport,
         &parking_name,
         &via_taxiways,
-        &cross_runways,
         true,
         start_lat,
         start_lon,
@@ -2399,7 +2399,7 @@ pub fn tool_engage_park(ctx: &ToolContext, args: &Map<String, Value>) -> String 
         Ok(r) => r,
         Err(e) => return format!("error: {e}"),
     };
-    let displaced = match engage(ctx, Box::new(route.profile)) {
+    let displaced = match engage_ground(ctx, proposal, None, Box::new(route.profile)) {
         Ok(d) => d,
         Err(e) => return e,
     };
@@ -2439,7 +2439,6 @@ fn build_park_route(
     airport: &str,
     parking_name: &str,
     via_taxiways: &[String],
-    cross_runways: &[String],
     may_start_on_runway: bool,
     start_lat: f64,
     start_lon: f64,
@@ -2447,7 +2446,7 @@ fn build_park_route(
 ) -> std::result::Result<ParkRoute, String> {
     ensure_runway_conn(ctx).map_err(|e| e.to_string())?;
     let start = TaxiStart { lat: start_lat, lon: start_lon, heading_deg: start_heading_deg };
-    let PlannedTaxi { plan, parking, on_runway, via_runways, .. } = {
+    let PlannedTaxi { plan, parking, start_runway, via_runways, .. } = {
         let guard = ctx.runway_conn.lock().unwrap();
         let conn = guard.as_ref().unwrap();
         let graph = taxi_graph(ctx, conn, airport).map_err(|e| e.to_string())?;
@@ -2483,7 +2482,11 @@ fn build_park_route(
         }
     }
     let leg_count = legs_ft.len();
-    let clearances = runway_clearances(&zones, on_runway && may_start_on_runway, cross_runways, &via_runways);
+    let clearances = RunwayClearances {
+        exit: start_runway.filter(|_| may_start_on_runway)
+            .map(|ends| (usize::from(pullout_ft.is_some()), ends)),
+        along: via_runways,
+    };
     let profile = TaxiProfile::new(legs_ft, names)
         .with_final_pose(final_pose)
         .parking_at(resolved.spot_name.clone())
@@ -2512,7 +2515,34 @@ fn build_park_route(
     Ok(ParkRoute { profile, headline, details })
 }
 
+fn commit_arrival(
+    ctx: &ToolContext,
+    proposal: Option<crate::core::supervisor::Proposal>,
+    plan: LandingPlan,
+    reply: String,
+) -> String {
+    let Some(ticket) = proposal else {
+        return "error: missing aircraft observation".into();
+    };
+    ctx.commit(|p| {
+        p.revalidate(ticket).map_err(|e| format!("error: {e}"))?;
+        if !p.supervisor.capabilities.ground {
+            return Err("error: ground controls unavailable".into());
+        }
+        match p.landing_plan_mut().map(|h| h.set_landing_plan(plan)) {
+            Some(Ok(())) => {
+                p.supervisor.revise();
+                Ok(reply)
+            }
+            Some(Err(e)) => Err(format!("error: {e}")),
+            None => Err(NO_PATTERN.to_string()),
+        }
+    })
+    .unwrap_or_else(|e| e)
+}
+
 pub fn tool_choose_runway_exit(ctx: &ToolContext, args: &Map<String, Value>) -> String {
+    let proposal = ctx.pilot.lock().proposal();
     let taxiway = match args.get("taxiway_name") {
         Some(Value::Null) | None => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -2573,14 +2603,11 @@ pub fn tool_choose_runway_exit(ctx: &ToolContext, args: &Map<String, Value>) -> 
         Some(t) => format!("preferred runway exit set to {:?}{note}", t),
         None => format!("preferred runway exit cleared{note}"),
     };
-    match ctx.pilot.lock().landing_plan_mut().map(|h| h.set_landing_plan(plan)) {
-        Some(Ok(())) => display,
-        Some(Err(e)) => format!("error: {e}"),
-        None => NO_PATTERN.to_string(),
-    }
+    commit_arrival(ctx, proposal, plan, display)
 }
 
 pub fn tool_plan_arrival(ctx: &ToolContext, args: &Map<String, Value>) -> String {
+    let proposal = ctx.pilot.lock().proposal();
     let parking_name = match arg_str(args, "parking_name") {
         Ok(s) => s.to_string(),
         Err(e) => return format!("error: {}", e),
@@ -2653,11 +2680,7 @@ pub fn tool_plan_arrival(ctx: &ToolContext, args: &Map<String, Value>) -> String
         arrival.summary,
     );
     let plan = LandingPlan { exit: Some(exit.plan()), arrival: Some(arrival), fallbacks };
-    match ctx.pilot.lock().landing_plan_mut().map(|h| h.set_landing_plan(plan)) {
-        Some(Ok(())) => reply,
-        Some(Err(e)) => format!("error: {e}"),
-        None => NO_PATTERN.to_string(),
-    }
+    commit_arrival(ctx, proposal, plan, reply)
 }
 
 /// Backup exits planned beyond the chosen one.
@@ -2754,7 +2777,6 @@ fn arrival_from_exit(
         airport,
         parking_name,
         via_taxiways,
-        &[],
         false,
         exit.end_lat_deg,
         exit.end_lon_deg,
@@ -3000,7 +3022,8 @@ pub fn tool_list_runway_exits(ctx: &ToolContext, args: &Map<String, Value>) -> S
 /// drives from wherever the aircraft really is, so an explicit
 /// `start_lat`/`start_lon` far from the live position (e.g. a node ahead,
 /// to dodge a "behind you" error) would leave it chasing a leg it isn't
-/// on. Refuse those.
+/// on. Refuse those. Even nearby hints must not move the aircraft onto
+/// a runway for purposes of determining which hold can be skipped.
 fn resolve_engage_start_latlon(
     ctx: &ToolContext,
     args: &Map<String, Value>,
@@ -3014,8 +3037,10 @@ fn resolve_engage_start_latlon(
                 "start_lat/start_lon is {off_ft:.0} ft from the aircraft's actual position; this taxis from where the aircraft really is, so omit start_lat/start_lon (they're for plan_* previews)"
             ));
         }
+        Ok((live_lat, live_lon))
+    } else {
+        Ok((lat, lon))
     }
-    Ok((lat, lon))
 }
 
 fn resolve_start_latlon(
@@ -3099,7 +3124,18 @@ pub fn tool_sql_query(ctx: &ToolContext, args: &Map<String, Value>) -> String {
     }
     let guard = ctx.runway_conn.lock().unwrap();
     let conn = guard.as_ref().unwrap();
-    let mut stmt = match conn.prepare(&query) {
+    // Separate inspection from general SQL execution. Restrict requests
+    // to a single projection. This is a guardrail, not a SQL sandbox.
+    let sql = query.trim().trim_end_matches(';').trim_end();
+    let first = sql
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(first.as_str(), "select" | "with" | "describe" | "show") || sql.contains(';') {
+        return "error: sql_query accepts a single read-only SELECT, WITH, SHOW or DESCRIBE".into();
+    }
+    let mut stmt = match conn.prepare(sql) {
         Ok(s) => s,
         Err(e) => return format!("error: {}", e),
     };
@@ -3297,6 +3333,37 @@ pub fn dispatch_tool(name: &str, arguments: &str, ctx: &ToolContext) -> ToolResu
     let Value::Object(map) = args else {
         return ToolResult::from_output("error: arguments must be an object".to_string());
     };
+    if matches!(name, "engage_taxi" | "engage_park") && map.contains_key("cross_runways") {
+        return ToolResult::from_output(
+            "error: omit cross_runways. Install the route first, then use cross_runway once per confirmed crossing.".into(),
+        );
+    }
+    // A malformed preview flag must never turn a query into a command.
+    let preview = match (name, map.get("preview")) {
+        ("fly" | "engage_dead_stick_landing", Some(Value::Bool(v))) => *v,
+        ("fly" | "engage_dead_stick_landing", Some(v)) if !v.is_null() => {
+            return ToolResult::from_output("error: preview must be a boolean or null".into());
+        }
+        _ => false,
+    };
+    if !preview && !matches!(
+        name,
+        "get_status"
+            | "plan_taxi_route"
+            | "plan_park_route"
+            | "list_runway_exits"
+            | "list_profiles"
+            | "sleep"
+            | "mission_complete"
+            | "sql_query"
+            | "find_dead_stick_candidates"
+            | "takeoff_checklist"
+            | "fly"
+    ) {
+        if let Err(e) = ctx.pilot.lock().supervisor.writable() {
+            return ToolResult::from_output(format!("error: {e}"));
+        }
+    }
     let output = match name {
         "fly" => tool_fly(ctx, &map),
         "get_status" => tool_get_status(ctx, &map),
@@ -3417,7 +3484,7 @@ pub fn tool_schemas(include_mission_complete: bool) -> Vec<ToolDef> {
         ),
         schema(
             "find_dead_stick_candidates",
-            "Find runways reachable in a still-air glide from the current position. Returns a TSV with one row per runway end (both directions of every paved-or-grass runway ≥1500 ft within glide range), scored by reach margin in NM, with optional headwind alignment if wind is known. Uses the configured aircraft glide_ratio. The top of the list is the best dead-stick choice; bias toward margin_nm > 1 NM and longer / paved surfaces, and prefer the end with the most positive headwind_kt. Call this BEFORE engage_dead_stick_landing so you (and the operator on the radio) know the options. Pass the `side` value from the chosen row straight through to engage_dead_stick_landing — it's picked so the aircraft is already on the inside of the pattern, which avoids the centerline-crossing maneuver that costs altitude in an engine-out. Ignore published traffic-side conventions for dead-stick; glide path beats procedure when there's no engine. Returns '0 reachable runways' when nothing is in glide — at that point the answer is an off-airport landing, not this tool.",
+            "Find runways reachable in a still-air glide from the current position. Returns a TSV with one row per runway end (both directions of every paved-or-grass runway ≥1500 ft within glide range), scored by reach margin in NM, with optional headwind alignment if wind is known. Uses the configured aircraft glide_ratio. These are geometric candidates only. Assess the actual trajectory with engage_dead_stick_landing(preview=true). Call this BEFORE engage_dead_stick_landing so you (and the operator on the radio) know the options. Treat the `side` value from the chosen row as a suggestion to engage_dead_stick_landing — it's picked so the aircraft is already on the inside of the pattern, which avoids the centerline-crossing maneuver that costs altitude in an engine-out. Ignore published traffic-side conventions for dead-stick; glide path beats procedure when there's no engine. Returns '0 reachable runways' when nothing is in glide — at that point the answer is an off-airport landing, not this tool.",
             json!({
                 "lat": {"type": "number", "description": "Current latitude in degrees."},
                 "lon": {"type": "number", "description": "Current longitude in degrees."},
@@ -3431,13 +3498,14 @@ pub fn tool_schemas(include_mission_complete: bool) -> Vec<ToolDef> {
         ),
         schema(
             "engage_dead_stick_landing",
-            "Engage the engine-out / dead-stick landing profile on the named runway. Owns all three axes. Glides at best-glide speed (vbg) toward the Low Key fix (abeam touchdown on the pattern side at ~1000 ft AGL), then runs Downwind → Base → Final → Roundout → Flare → Rollout with throttle locked at zero throughout. There is NO go-around — a powerless aircraft can't climb. Use when the operator declares engine failure or pulls power to idle and asks you to land. Refuses if the aircraft is on the ground or if the chosen runway is outside still-air glide range (use find_dead_stick_candidates to enumerate reachable options first). Bias toward candidates with margin_nm > 1 so you have buffer for headwinds and pattern maneuvering. After engaging, do NOT fly a plan — talk to ATC, brief the operator, and let the autopilot fly. At touchdown it hands off to landing_rollout, which keeps the throttle closed and brakes to a stop on the centerline.",
+            "Assess or engage an engine-out landing for a specific runway and side. A still-air trajectory simulation checks touchdown location and impact before engagement. It does not model obstacles, wind, or actual runway conditions. Preview is read-only. A failed forecast leaves the prior guidance unchanged. An accepted landing owns all axes through internal handoff, with no powered go-around.",
             json!({
                 "airport_ident": {"type": "string", "description": "ICAO airport code of the chosen runway (e.g. 'KSEA')."},
                 "runway_ident": {"type": "string", "description": "Runway end identifier (e.g. '16L', '34R')."},
-                "side": {"type": ["string", "null"], "description": "Traffic pattern side: 'left' or 'right'. Pass the value from the corresponding row of `find_dead_stick_candidates` — it's picked to keep the aircraft on the inside of the pattern (no centerline crossing, no extra turning under glide). Defaults to 'left' if omitted, which is rarely what you want for a dead-stick."}
+                "preview": {"type":["boolean","null"],"description":"Only assess the still-air trajectory. Never change controls."},
+                "side": {"type": ["string", "null"], "description": "Traffic pattern side, left or right. Assess each candidate separately."}
             }),
-            &["airport_ident", "runway_ident", "side"],
+            &["airport_ident", "runway_ident", "side", "preview"],
         ),
         schema(
             "takeoff_checklist",
@@ -3468,7 +3536,7 @@ pub fn tool_schemas(include_mission_complete: bool) -> Vec<ToolDef> {
         ),
         schema(
             "broadcast_on_radio",
-            "Transmit a text message over a COM radio. This is the ONLY way your words reach ATC or anyone outside the cockpit — plain-text replies are visible to the operator only and are not transmitted. Use for every clearance acknowledgment, readback, position call, or external radio call, in standard aviation phraseology. A readback satisfies ATC; the corresponding tool call satisfies the aircraft — both are required. Completes immediately (the message is queued for transmission on the next sim tick).",
+            "Transmit a text message over a COM radio. This is the ONLY way your words reach ATC or anyone outside the cockpit — plain-text replies are visible to the operator only and are not transmitted. Use for every clearance acknowledgment, readback, position call, or external radio call, in standard aviation phraseology. A readback satisfies ATC; the corresponding tool call satisfies the aircraft — both are required. This is recorded on the simulated radio. Delivery and acknowledgment are separate.",
             json!({
                 "radio": {"type": "string", "description": "Radio name: 'com1' or 'com2'."},
                 "message": {"type": "string", "description": "The exact words to transmit, e.g. 'Seattle Tower, Cessna 123AB, runway 16L cleared for takeoff'."}
@@ -3477,7 +3545,7 @@ pub fn tool_schemas(include_mission_complete: bool) -> Vec<ToolDef> {
         ),
         schema(
             "cross_runway",
-            "ATC cleared you to cross a runway ('cross runway 16R'): the taxi holding short of it (or about to) continues across. Every taxi stops at the hold-short of each runway on its route that it isn't cleared to cross, including the planned taxi to parking after landing, and reports 'holding short of runway ...'. Never call this without ATC's clearance to cross. Clears that runway on the active taxi and on any planned taxi to parking. Crossings only: where a route taxis along the runway itself (it does that only when via_taxiways names the runway, or when there is no other way across), a crossing clearance doesn't cover it and the reply says so.",
+            "ATC cleared you to cross a runway ('cross runway 16R'): the taxi holding short of it (or about to) continues across. Every taxi stops at the hold-short of each runway on its route that it isn't cleared to cross, including the planned taxi to parking after landing, and reports 'holding short of runway ...'. Never call this without ATC's clearance to cross. Requires a current operator grant (cross:16R for runway 16R). Releases one crossing on the installed taxi or planned route to parking. Crossings only: where a route taxis along the runway itself (it does that only when via_taxiways names the runway, or when there is no other way across), a crossing clearance doesn't cover it and the reply says so.",
             json!({"runway_ident": {"type": "string", "description": "The runway cleared to cross; either end's ident works (e.g. '16R' or '34L')."}}),
             &["runway_ident"],
         ),
@@ -3501,7 +3569,7 @@ pub fn tool_schemas(include_mission_complete: bool) -> Vec<ToolDef> {
         ),
         schema(
             "engage_line_up",
-            "Cross the hold-short onto the runway, turn to runway heading, and stop with the nose aligned for takeoff — the 'line up and wait' clearance in ATC phraseology. Displaces any active three-axis profile. Preconditions: aircraft at or near the hold-short for this runway (errors out if more than ~300 ft from the entry point). Completes when the aircraft is stopped aligned on the centerline — a state-change heartbeat fires 'completed: line_up'. Next: fly the takeoff (takeoff(rwy).then(...)). If ATC already issued the takeoff clearance ('cleared for takeoff runway X'), fly it immediately on the completed heartbeat without waiting for more operator prompts; not while active_profiles still lists line_up.",
+            "Cross the hold-short onto the runway, turn to runway heading, and stop with the nose aligned for takeoff — the 'line up and wait' clearance in ATC phraseology. Displaces any active three-axis profile. Preconditions: aircraft at or near the hold-short for this runway (errors out if more than ~300 ft from the entry point). Completes when the aircraft is stopped aligned on the centerline — a state-change heartbeat fires 'completed: line_up'. Next: fly the takeoff (takeoff(rwy).then(...)). In live operation, wait for line_up to complete and obtain an operator takeoff grant for this airport and runway before requesting departure.",
             json!({
                 "airport_ident": {
                     "type": "string",
@@ -3543,11 +3611,6 @@ pub fn tool_schemas(include_mission_complete: bool) -> Vec<ToolDef> {
                     "items": {"type": "string"},
                     "description": "Ordered list of taxiway names from the clearance, e.g. ['A', 'D']. Pass [] to let the planner pick the shortest route. Routes cross runways but never taxi along one unless it is named here: put the runway in the list ('16R') only when ATC clears you onto it ('taxi via runway 16R', 'backtaxi 16R')."
                 },
-                "cross_runways": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Runways ATC cleared you to cross in this taxi clearance ('taxi via G, A, cross runway 16R' → ['16R']). The taxi stops at the hold-short of every other runway on the route; pass [] when no crossing was cleared, and call cross_runway when it is. Crossing only: a clearance to taxi along a runway goes in via_taxiways."
-                },
                 "intersection": {
                     "type": ["string", "null"],
                     "description": "When ATC clears an intersection departure ('hold short of 19 at Charlie'), pass the taxiway name here (e.g. 'C'). The planner routes to the hold-short at that specific intersection instead of the full-length threshold. Null = hold short of the full-length threshold."
@@ -3561,7 +3624,7 @@ pub fn tool_schemas(include_mission_complete: bool) -> Vec<ToolDef> {
                     "description": "Starting longitude. If null, the current aircraft position is used."
                 }
             }),
-            &["airport_ident", "destination_runway", "via_taxiways", "cross_runways", "intersection", "start_lat", "start_lon"],
+            &["airport_ident", "destination_runway", "via_taxiways", "intersection", "start_lat", "start_lon"],
         ),
         schema(
             "plan_taxi_route",
@@ -3608,11 +3671,6 @@ pub fn tool_schemas(include_mission_complete: bool) -> Vec<ToolDef> {
                     "items": {"type": "string"},
                     "description": "Ordered list of taxiway names if you want a specific routing, e.g. ['B', 'A']. Pass [] for shortest route. Routes cross runways but never taxi along one unless it is named here: put the runway in the list ('16R') only when ATC clears you onto it ('taxi via runway 16R', 'backtaxi 16R')."
                 },
-                "cross_runways": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Runways ATC cleared you to cross in this taxi clearance ('taxi via G, A, cross runway 16R' → ['16R']). The taxi stops at the hold-short of every other runway on the route; pass [] when no crossing was cleared, and call cross_runway when it is. Crossing only: a clearance to taxi along a runway goes in via_taxiways."
-                },
                 "start_lat": {
                     "type": ["number", "null"],
                     "description": "Starting latitude. If null, the current aircraft position is used."
@@ -3622,7 +3680,7 @@ pub fn tool_schemas(include_mission_complete: bool) -> Vec<ToolDef> {
                     "description": "Starting longitude. If null, the current aircraft position is used."
                 }
             }),
-            &["airport_ident", "parking_name", "via_taxiways", "cross_runways", "start_lat", "start_lon"],
+            &["airport_ident", "parking_name", "via_taxiways", "start_lat", "start_lon"],
         ),
         schema(
             "plan_park_route",

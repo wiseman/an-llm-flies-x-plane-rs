@@ -76,7 +76,6 @@ impl ScenarioRunner {
         let mut touchdown_centerline_ft: Option<f64> = None;
         let mut touchdown_sink_fpm: Option<f64> = None;
         let mut max_final_bank_deg: f64 = 0.0;
-        let mut prev_airborne = false;
 
         while raw_state.time_s <= self.max_time_s {
             let (estimated, commands) = pilot.update(&raw_state, self.dt);
@@ -106,29 +105,22 @@ impl ScenarioRunner {
                 max_final_bank_deg = max_final_bank_deg.max(estimated.roll_deg.abs());
             }
 
-            let pre_step = raw_state.clone();
-            let mut stepped = raw_state.clone();
-            model.step(&mut stepped, &commands, self.dt);
-            raw_state = stepped;
+            // Stop on the state just logged. Checking after the dynamics
+            // step would omit the first stationary sample from history.
+            if phase == FlightPhase::TaxiClear
+                || (phase == FlightPhase::Rollout && raw_state.ground_velocity_ft_s.length() < 1.0)
+            {
+                break;
+            }
 
-            if prev_airborne && raw_state.on_ground && touchdown_runway_x_ft.is_none() {
+            // Capture the contact step's velocity before the ground model
+            // clamps it to zero. The preceding tick can still be flaring.
+            let impact_fpm = model.step(&mut raw_state, &commands, self.dt);
+            if impact_fpm.is_some() && touchdown_runway_x_ft.is_none() {
                 let td = runway_frame.to_runway_frame(raw_state.position_ft);
                 touchdown_runway_x_ft = Some(td.x);
                 touchdown_centerline_ft = Some(td.y);
-                touchdown_sink_fpm = Some(pre_step.vertical_speed_ft_s * 60.0);
-            }
-            prev_airborne = !raw_state.on_ground;
-
-            if phase == FlightPhase::TaxiClear {
-                break;
-            }
-            // ModeManager holds Rollout until past the runway end, so a
-            // sim that brakes to a stop mid-runway would otherwise spin
-            // to max_time_s.
-            if phase == FlightPhase::Rollout
-                && raw_state.ground_velocity_ft_s.length() < 1.0
-            {
-                break;
+                touchdown_sink_fpm = impact_fpm;
             }
         }
 

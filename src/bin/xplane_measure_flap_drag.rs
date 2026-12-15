@@ -143,6 +143,7 @@ fn measure_glide(
         let aileron =
             bank_ctrl.update(0.0, state.roll_deg, state.p_rad_s, dt);
         let cmds = ActuatorCommands {
+            axes: xplane_pilot::core::profiles::AxisSet::ALL,
             aileron: clamp(aileron, -1.0, 1.0),
             elevator: clamp(elevator, -1.0, 1.0),
             rudder: 0.0,

@@ -26,7 +26,6 @@ fn make_state(heading_deg: f64, ias_kt: f64, on_ground: bool) -> AircraftState {
         q_rad_s: 0.0,
         r_rad_s: 0.0,
         ias_kt,
-        tas_kt: ias_kt,
         gs_kt: ias_kt,
         vs_fpm: 0.0,
         ground_velocity_ft_s: Vec2::ZERO,

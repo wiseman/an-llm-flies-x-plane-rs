@@ -200,13 +200,22 @@ struct BusInner {
     radio_buffer: VecDeque<String>,
 }
 
+/// A heartbeat line is "<reason> | status={...big JSON...}": the reason is
+/// for people (panes, replays, transcripts), the JSON for the LLM and the
+/// on-disk log.
+pub fn heartbeat_reason(text: &str) -> &str {
+    text.split(" | status=").next().unwrap_or(text).trim_end()
+}
+
 #[derive(Clone)]
 pub struct SimBus {
     inner: Arc<Mutex<BusInner>>,
-    /// True while the LLM worker is blocked on a `create_response` HTTP
-    /// round-trip. Lock-free so the TUI draw path can poll every frame
+    /// True while the pilot worker processes queued messages, including
+    /// tool calls. Lock-free so the TUI draw path can poll every frame
     /// without contending with producers pushing log lines.
     llm_busy: Arc<AtomicBool>,
+    pub(crate) replay: Option<Arc<crate::replay::Recorder>>,
+    pub(crate) delay: Option<Arc<crate::eval_runner::PilotDelay>>,
 }
 
 impl SimBus {
@@ -219,6 +228,8 @@ impl SimBus {
                 log_buffer: VecDeque::with_capacity(LOG_MAX_LINES),
                 radio_buffer: VecDeque::with_capacity(RADIO_MAX_LINES),
             })),
+            replay: None,
+            delay: None,
             llm_busy: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -266,6 +277,16 @@ impl SimBus {
     }
 
     pub fn push_log_entry(&self, entry: LogEntry) {
+        if let Some(rec) = &self.replay {
+            match entry.kind {
+                LogKind::Thinking | LogKind::Tokens | LogKind::Voice => (),
+                LogKind::Heartbeat => rec.event("Heartbeat", heartbeat_reason(&entry.text)),
+                LogKind::ToolCall if entry.tool.as_ref().is_some_and(|t| !t.ok) => {
+                    rec.event("ToolError", &entry.text)
+                }
+                _ => rec.event(&format!("{:?}", entry.kind), &entry.text),
+            }
+        }
         let formatted = entry.formatted();
         let (echo, file_log) = {
             let mut g = self.inner.lock();
@@ -285,6 +306,7 @@ impl SimBus {
 
     pub fn push_radio(&self, text: impl Into<String>) {
         let text = text.into();
+        if let Some(rec) = &self.replay { rec.event("Radio", &text); }
         let (echo, file_log) = {
             let mut g = self.inner.lock();
             if g.radio_buffer.len() == RADIO_MAX_LINES {

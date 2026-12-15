@@ -169,9 +169,20 @@ impl<T: Any> AsAny for T {
     fn as_any_mut(&mut self) -> &mut dyn Any { self }
 }
 
+impl dyn GuidanceProfile + '_ {
+    /// Policy decisions use the implementation, independent of its display name.
+    pub(crate) fn is<T: GuidanceProfile + 'static>(&self) -> bool {
+        self.as_any().is::<T>()
+    }
+}
+
 pub trait GuidanceProfile: Send + AsAny {
     fn name(&self) -> &'static str;
     fn owns(&self) -> AxisSet;
+    /// Logical placeholders fill coverage gaps without enabling outputs.
+    fn drives_controls(&self) -> bool {
+        true
+    }
     fn contribute(&mut self, state: &AircraftState, dt: f64) -> ProfileTick;
 
     /// For `PatternFlyProfile` observers that want to expose extra metadata on
@@ -271,6 +282,7 @@ pub struct PatternMetadata {
 
 pub struct IdleLateralProfile;
 impl GuidanceProfile for IdleLateralProfile {
+    fn drives_controls(&self) -> bool { false }
     fn name(&self) -> &'static str { "idle_lateral" }
     fn owns(&self) -> AxisSet { AxisSet::LATERAL }
     fn contribute(&mut self, _: &AircraftState, _: f64) -> ProfileTick {
@@ -284,6 +296,7 @@ impl GuidanceProfile for IdleLateralProfile {
 
 pub struct IdleVerticalProfile;
 impl GuidanceProfile for IdleVerticalProfile {
+    fn drives_controls(&self) -> bool { false }
     fn name(&self) -> &'static str { "idle_vertical" }
     fn owns(&self) -> AxisSet { AxisSet::VERTICAL }
     fn contribute(&mut self, _: &AircraftState, _: f64) -> ProfileTick {
@@ -303,6 +316,7 @@ impl IdleSpeedProfile {
     pub fn new(default_speed_kt: f64) -> Self { Self { default_speed_kt } }
 }
 impl GuidanceProfile for IdleSpeedProfile {
+    fn drives_controls(&self) -> bool { false }
     fn name(&self) -> &'static str { "idle_speed" }
     fn owns(&self) -> AxisSet { AxisSet::SPEED }
     fn contribute(&mut self, _: &AircraftState, _: f64) -> ProfileTick {
@@ -343,11 +357,11 @@ impl GuidanceProfile for HeadingHoldProfile {
     fn name(&self) -> &'static str { "heading_hold" }
     fn owns(&self) -> AxisSet { AxisSet::LATERAL }
     fn contribute(&mut self, state: &AircraftState, _dt: f64) -> ProfileTick {
-        let error = wrap_degrees_180(self.heading_deg - state.track_deg);
+        let error = wrap_degrees_180(self.heading_deg - state.heading_deg);
         let target_bank = clamp(error * 0.35, -self.max_bank_deg, self.max_bank_deg);
         ProfileTick::contribution_only(ProfileContribution {
             lateral_mode: Some(LateralMode::TrackHold),
-            target_track_deg: Some(self.heading_deg),
+            target_track_deg: None,
             target_heading_deg: Some(self.heading_deg),
             target_bank_deg: Some(target_bank),
             ..Default::default()
@@ -1072,11 +1086,7 @@ impl PatternFlyProfile {
             self.pattern.final_leg,
             bank_limit.min(8.0),
         );
-        // Lower base pitch + gentler ramp so the plane keeps descending
-        // through the roundout rather than leveling off and floating.
-        // Old form (2.5 + δ·0.12) produced 4.9° at touchdown, which held the
-        // aircraft ~1400 ft down the pavement before wheels touched.
-        let pitch_cmd = 1.5 + ((self.config.flare.roundout_height_ft - state.landing_agl_ft()).max(0.0)) * 0.08;
+        let pitch_cmd = self.mode_manager.roundout.pitch_deg(&self.config.flare, state);
         GuidanceTargets {
             lateral_mode: LateralMode::PathFollow,
             vertical_mode: VerticalMode::PitchHold,
@@ -1314,6 +1324,7 @@ impl GuidanceProfile for PatternFlyProfile {
         };
         Some(SpatialOverlay {
             runway: Some(self.runway_frame.runway.clone()),
+            roundout: (self.phase == FlightPhase::Final).then_some(self.mode_manager.roundout),
             pattern_legs,
             active_pattern_leg,
             route,
@@ -1399,7 +1410,7 @@ impl GuidanceProfile for PatternFlyProfile {
                 })
             }
             FlightPhase::Final => {
-                let target_agl = self.config.flare.roundout_height_ft;
+                let target_agl = self.mode_manager.roundout_height_ft(state);
                 let descent_remaining_ft = (state.landing_agl_ft() - target_agl).max(0.0);
                 let eta = if state.vs_fpm < -10.0 {
                     // -vs_fpm ft/min → divide by 60 → ft/s
@@ -1514,10 +1525,10 @@ impl RunwayHold {
 /// either end's ident.
 #[derive(Debug, Clone, Default)]
 pub struct RunwayClearances {
-    /// Runways it may cross ("cross runway 16R").
-    pub cross: Vec<String>,
-    /// Runways it may taxi along: named in the route ("taxi via runway
-    /// 16R"), or the one it starts on.
+    /// First network leg (after any pullout) and the runway underfoot.
+    /// Leaving it never clears another encounter with the same runway.
+    pub exit: Option<(usize, [String; 2])>,
+    /// Runways named in the route ("taxi via runway 16R").
     pub along: Vec<String>,
 }
 
@@ -1668,8 +1679,13 @@ impl TaxiProfile {
             prev = rw;
         }
         for h in &mut self.runway_holds {
-            let by = if h.along { &cleared.along } else { &cleared.cross };
-            h.cleared = h.runways.iter().any(|r| by.iter().any(|c| same_runway_ident(r, c)));
+            let leaving = cleared.exit.as_ref().is_some_and(|(leg, ends)| {
+                h.leg_idx == *leg
+                    && h.runways.iter().all(|r| ends.iter().any(|e| same_runway_ident(r, e)))
+            });
+            h.cleared = leaving || (h.along && h.runways.iter().any(|r| {
+                cleared.along.iter().any(|c| same_runway_ident(r, c))
+            }));
         }
         self
     }
@@ -1683,6 +1699,7 @@ impl TaxiProfile {
             if h.runways.iter().any(|r| same_runway_ident(r, runway)) {
                 h.cleared = true;
                 n += 1;
+                break;
             }
         }
         n

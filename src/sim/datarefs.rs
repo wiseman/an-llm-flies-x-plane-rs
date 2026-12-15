@@ -34,7 +34,9 @@ pub const FLAP_HANDLE_REQUEST_RATIO: DatarefSpec = DatarefSpec::new("sim/cockpit
 pub const GEAR_HANDLE_DOWN: DatarefSpec = DatarefSpec::new("sim/cockpit2/controls/gear_handle_down");
 pub const Y_AGL_M: DatarefSpec = DatarefSpec::new("sim/flightmodel/position/y_agl");
 pub const SIM_TIME_S: DatarefSpec = DatarefSpec::new("sim/time/total_running_time_sec");
-pub const ON_GROUND_0: DatarefSpec = DatarefSpec::at("sim/flightmodel2/gear/on_ground", 0);
+/// Any wheel in contact. Gear 0 can still be airborne on the mains,
+/// and low radio height alone can mean the aircraft is still floating.
+pub const ON_GROUND_ANY: DatarefSpec = DatarefSpec::new("sim/flightmodel/failures/onground_any");
 pub const HAS_CRASHED: DatarefSpec = DatarefSpec::new("sim/flightmodel2/misc/has_crashed");
 /// Total fuel mass onboard, summed across all tanks, in kg.
 pub const FUEL_KG: DatarefSpec = DatarefSpec::new("sim/flightmodel/weight/m_fuel_total");
@@ -51,6 +53,11 @@ pub const FUEL_FLOW_KG_SEC: DatarefSpec =
 /// each engine separately.
 pub const ENGINE_RPM: DatarefSpec =
     DatarefSpec::new("sim/cockpit2/engine/indicators/engine_speed_rpm");
+
+/// X-Plane engine 0 combustion state. The propeller can windmill after
+/// a fuel cutoff, so a positive tachometer reading alone is insufficient.
+pub const ENGINE_BURNING_FUEL: DatarefSpec =
+    DatarefSpec::at("sim/flightmodel2/engines/engine_is_burning_fuel", 0);
 
 pub const YOKE_PITCH_RATIO: DatarefSpec = DatarefSpec::new("sim/joystick/yoke_pitch_ratio");
 pub const YOKE_ROLL_RATIO: DatarefSpec = DatarefSpec::new("sim/joystick/yoke_roll_ratio");
@@ -99,12 +106,13 @@ pub const STATE_DATAREFS: &[DatarefSpec] = &[
     GEAR_HANDLE_DOWN,
     Y_AGL_M,
     SIM_TIME_S,
-    ON_GROUND_0,
+    ON_GROUND_ANY,
     HAS_CRASHED,
     FUEL_KG,
     FUEL_CAPACITY_KG,
     FUEL_FLOW_KG_SEC,
     ENGINE_RPM,
+    ENGINE_BURNING_FUEL,
     PARKING_BRAKE_RATIO,
     COM1_FREQUENCY_HZ_833,
     COM2_FREQUENCY_HZ_833,
@@ -136,5 +144,5 @@ pub const BOOTSTRAP_DATAREFS: &[DatarefSpec] = &[
     ROLL_DEG,
     HEADING_DEG,
     Y_AGL_M,
-    ON_GROUND_0,
+    ON_GROUND_ANY,
 ];

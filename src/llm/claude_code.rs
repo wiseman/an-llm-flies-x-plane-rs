@@ -247,7 +247,7 @@ impl ClaudeSession {
         emit_log_kind(
             bus.as_ref(),
             LogKind::System,
-            &format!("[claude-code] tools served at {}", mcp.url),
+            "[claude-code] pilot tools ready on private loopback session",
         );
         let system_prompt = format!(
             "{}{}",

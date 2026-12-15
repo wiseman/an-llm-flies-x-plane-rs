@@ -10,6 +10,7 @@ pub mod guidance;
 pub mod live_runner;
 pub mod llm;
 pub mod plan;
+mod replay;
 pub mod sim;
 pub mod track;
 pub mod transcribe;

@@ -51,6 +51,14 @@ impl McpServer {
             .to_ip()
             .ok_or_else(|| anyhow!("MCP server has no IP address"))?
             .port();
+        // Private per-session capability for this loopback transport.
+        let mut nonce = [0u8; 24];
+        getrandom::fill(&mut nonce).map_err(|e| anyhow!("session nonce: {e}"))?;
+        let path = format!(
+            "/mcp/{}",
+            nonce.iter().map(|v| format!("{v:02x}")).collect::<String>()
+        );
+        let url = format!("http://127.0.0.1:{port}{path}");
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let end_turn_requested = Arc::new(AtomicBool::new(false));
@@ -60,6 +68,9 @@ impl McpServer {
             .spawn(move || {
                 while !thread_stop.load(Ordering::Acquire) {
                     match server.recv_timeout(Duration::from_millis(200)) {
+                        Ok(Some(request)) if request.url() != path => {
+                            let _ = request.respond(tiny_http::Response::empty(404));
+                        }
                         Ok(Some(request)) => serve(request, &ctx, bus.as_ref(), &end_turn),
                         Ok(None) => continue,
                         Err(_) => return,
@@ -67,7 +78,7 @@ impl McpServer {
                 }
             })?;
         Ok(Self {
-            url: format!("http://127.0.0.1:{port}/mcp"),
+            url,
             end_turn_requested,
             stop,
             handle: Some(handle),
@@ -99,8 +110,19 @@ fn serve(
         let _ = request.respond(tiny_http::Response::empty(405));
         return;
     }
+    const MAX_BODY_BYTES: usize = 256 * 1024;
+    if request.body_length().is_some_and(|n| n > MAX_BODY_BYTES) {
+        let _ = request.respond(tiny_http::Response::empty(413));
+        return;
+    }
     let mut body = String::new();
-    if request.as_reader().read_to_string(&mut body).is_err() {
+    if std::io::Read::read_to_string(
+        &mut std::io::Read::take(request.as_reader(), MAX_BODY_BYTES as u64 + 1),
+        &mut body,
+    )
+    .is_err()
+        || body.len() > MAX_BODY_BYTES
+    {
         let _ = request.respond(tiny_http::Response::empty(400));
         return;
     }

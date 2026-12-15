@@ -326,6 +326,15 @@ impl RCond {
 
     /// Things this condition is waiting on that nothing on board can
     /// make happen: ATC gates not yet opened, unsensed traffic.
+    pub fn pending_gates(&self, gates: &HashSet<String>, out: &mut Vec<String>) {
+        match self {
+            Self::Gate(t) if !gates.contains(t) => out.push(t.clone()),
+            Self::All(cs) | Self::Any(cs) => cs.iter().for_each(|c| c.pending_gates(gates, out)),
+            Self::Not(c) => c.pending_gates(gates, out),
+            _ => {}
+        }
+    }
+
     pub fn open_items(&self, gates: &HashSet<String>, out: &mut Vec<String>) {
         match self {
             RCond::Gate(t) if !gates.contains(t.as_str()) => out.push(format!("waiting for ATC: {t}")),

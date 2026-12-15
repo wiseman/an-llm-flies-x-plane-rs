@@ -5,6 +5,13 @@ use crate::types::{
     Waypoint, KT_TO_FPS,
 };
 
+/// Reduce both rudder and any compensating bank together on short final.
+pub fn slip_fade(agl_ft: f64) -> f64 {
+    const SLIP_OFF_AGL_FT: f64 = 250.0;
+    const SLIP_GONE_AGL_FT: f64 = 120.0;
+    ((agl_ft - SLIP_GONE_AGL_FT) / (SLIP_OFF_AGL_FT - SLIP_GONE_AGL_FT)).clamp(0.0, 1.0)
+}
+
 pub fn leg_projection(state: &AircraftState, leg: StraightLeg) -> (f64, f64, f64) {
     let path = leg.end_ft - leg.start_ft;
     let rel = state.position_ft - leg.start_ft;

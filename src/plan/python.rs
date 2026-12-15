@@ -58,6 +58,8 @@ pub fn run_plan_code(code: &str, context: &Value) -> Result<PythonOutcome> {
     let mut child = Command::new(python_executable())
         .arg("-I")
         .arg(dir.join("runner.py"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

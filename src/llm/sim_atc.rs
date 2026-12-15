@@ -159,6 +159,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sending_status_to_atc_does_not_refresh_the_pilots_revision() {
+        use crate::config::load_default_config_bundle;
+        use crate::core::mission_manager::PilotCore;
+        use crate::llm::tools::{dispatch_tool, ToolContext};
+        use crate::sim::simple_dynamics::SimpleAircraftModel;
+        use crate::types::Vec2;
+
+        let config = load_default_config_bundle();
+        let model = SimpleAircraftModel::new(config.clone(), Vec2::ZERO);
+        let mut pilot = PilotCore::new(config.clone());
+        pilot.update(&model.initial_state(), 0.2);
+        let mut ctx = ToolContext::new(Arc::new(parking_lot::Mutex::new(pilot)), config);
+        let (calls, rx) = unbounded();
+        ctx.sim_atc = Some(Arc::new(SimAtc {
+            calls,
+            pending: Default::default(),
+            stop: Default::default(),
+            handle: Default::default(),
+        }));
+        ctx.observe_revision();
+        ctx.pilot.lock().engage_airborne_holds(180., 1282., 70.);
+
+        let radio = r#"{"radio":"com1","message":"Checking in"}"#;
+        assert!(dispatch_tool("broadcast_on_radio", radio, &ctx).ok);
+        let status: serde_json::Value =
+            serde_json::from_str(&rx.try_recv().unwrap().status_json).unwrap();
+        assert_eq!(
+            status["supervision"]["revision"],
+            ctx.pilot.lock().supervisor.revision
+        );
+
+        let args = r#"{"name":"heading_hold"}"#;
+        let stale = dispatch_tool("disengage_profile", args, &ctx);
+        assert!(!stale.ok && stale.output.contains("get_status"), "{stale:?}");
+        assert!(dispatch_tool("get_status", "{}", &ctx).ok);
+        assert!(dispatch_tool("disengage_profile", args, &ctx).ok);
+    }
+
+    #[test]
     fn none_and_blank_replies_are_silence() {
         assert_eq!(transmission("NONE"), None);
         assert_eq!(transmission("  none \n"), None);

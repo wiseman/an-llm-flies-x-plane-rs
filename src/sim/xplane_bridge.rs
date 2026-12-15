@@ -20,7 +20,7 @@ use tungstenite::{client::IntoClientRequest, stream::MaybeTlsStream, Message, We
 use crate::sim::datarefs::{
     DatarefSpec, ACF_TAILNUM, BOOTSTRAP_DATAREFS, COMMAND_DATAREFS, ELEVATION_M,
     FLAP_HANDLE_DEPLOY_RATIO, FLAP_HANDLE_REQUEST_RATIO, GEAR_HANDLE_DOWN, HEADING_DEG, IAS_KT,
-    LATITUDE_DEG, LEFT_BRAKE_RATIO, LOCAL_VX_M_S, LOCAL_VZ_M_S, LONGITUDE_DEG, ON_GROUND_0,
+    LATITUDE_DEG, LEFT_BRAKE_RATIO, LOCAL_VX_M_S, LOCAL_VZ_M_S, LONGITUDE_DEG, ON_GROUND_ANY,
     OVERRIDE_JOYSTICK_HEADING, OVERRIDE_TOE_BRAKES, PARKING_BRAKE_RATIO, PITCH_DEG, P_DEG_S, Q_DEG_S, RESOLVE_ONLY_DATAREFS,
     RIGHT_BRAKE_RATIO, ROLL_DEG, R_DEG_S, SIM_TIME_S, STATE_DATAREFS, THROTTLE_ALL, VS_FPM,
     YOKE_HEADING_RATIO, YOKE_PITCH_RATIO, YOKE_ROLL_RATIO, Y_AGL_M,
@@ -79,18 +79,23 @@ pub fn latlon_from_offset_ft(offset_ft: Vec2, georef: GeoReference) -> (f64, f64
     (new_lat_rad.to_degrees(), new_lon_rad.to_degrees())
 }
 
-pub fn coerce_scalar(value: &Value) -> f64 {
-    match value {
-        Value::Number(n) => n.as_f64().unwrap_or(0.0),
-        Value::Bool(b) => {
-            if *b { 1.0 } else { 0.0 }
-        }
-        Value::Array(a) => a
-            .first()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0),
-        _ => 0.0,
+pub fn checked_scalar(value: &Value) -> Result<f64> {
+    let v = match value {
+        Value::Array(a) => a.first().ok_or_else(|| anyhow!("empty dataref array"))?,
+        _ => value,
+    };
+    match v {
+        Value::Bool(b) => Ok(if *b { 1. } else { 0. }),
+        _ => v
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| anyhow!("invalid dataref")),
     }
+}
+
+/// `checked_scalar`, with anything unreadable as zero.
+pub fn coerce_scalar(value: &Value) -> f64 {
+    checked_scalar(value).unwrap_or(0.0)
 }
 
 pub fn select_index(value: &Value, index: Option<i32>) -> Result<f64> {
@@ -99,9 +104,9 @@ pub fn select_index(value: &Value, index: Option<i32>) -> Result<f64> {
         if idx < 0 || idx as usize >= arr.len() {
             bail!("index {} out of range for array of length {}", idx, arr.len());
         }
-        return Ok(arr[idx as usize].as_f64().unwrap_or(0.0));
+        return checked_scalar(&arr[idx as usize]);
     }
-    Ok(value.as_f64().unwrap_or(0.0))
+    checked_scalar(value)
 }
 
 pub fn flap_ratio_to_setting(ratio: f64) -> i32 {
@@ -256,7 +261,7 @@ pub fn probe_bootstrap_sample(host: &str, port: u16, timeout_secs: u64) -> Resul
             heading_deg: values[HEADING_DEG.name],
         },
         alt_agl_ft: values[Y_AGL_M.name] * M_TO_FT,
-        on_ground: values[ON_GROUND_0.name] >= 0.5,
+        on_ground: values[ON_GROUND_ANY.name] >= 0.5,
     })
 }
 
@@ -351,16 +356,41 @@ pub fn activate_command_id(host: &str, port: u16, id: i64, duration_s: f64) -> R
 
 // -------- bridge --------
 
+/// X-Plane sends deltas. Even if one reading is bad, later entries in
+/// the same message may be the only notification of a change.
+fn merge_datarefs(
+    cache: &mut HashMap<&'static str, f64>,
+    names: &HashMap<String, &'static str>,
+    data: &serde_json::Map<String, Value>,
+) -> Result<()> {
+    let mut result = Ok(());
+    for (id, raw) in data {
+        let Some(&name) = names.get(id) else { continue };
+        match checked_scalar(raw) {
+            Ok(value) => {
+                cache.insert(name, value);
+            }
+            Err(e) => {
+                cache.remove(name);
+                if result.is_ok() {
+                    result = Err(e.context(format!("invalid sample for {name}")));
+                }
+            }
+        }
+    }
+    result
+}
+
 pub struct XPlaneWebBridge {
     pub georef: GeoReference,
     host: String,
     port: u16,
     read_ids: Arc<Mutex<HashMap<String, i64>>>,
     command_ids: Arc<Mutex<HashMap<String, i64>>>,
-    cached_values: Arc<Mutex<HashMap<String, f64>>>,
-    last_gear_down: Arc<Mutex<bool>>,
-    /// Last parking-brake value written on behalf of a profile, so the
-    /// dataref is only written on change and doesn't fight tool writes.
+    read_names: HashMap<String, &'static str>,
+    cached_values: Mutex<HashMap<&'static str, f64>>,
+    overrides: Mutex<(bool, bool)>,
+    delivery: Mutex<Delivery>,
     req_id: Arc<Mutex<i64>>,
     ws: Arc<Mutex<WebSocket<MaybeTlsStream<std::net::TcpStream>>>>,
     tail_number: Option<String>,
@@ -391,7 +421,10 @@ impl XPlaneWebBridge {
 
         let url = format!("ws://{}:{}/api/v3", host, port);
         let request = url.into_client_request()?;
-        let (ws, _) = tungstenite::connect(request)?;
+        let (mut ws, _) = tungstenite::connect(request)?;
+        if let MaybeTlsStream::Plain(s) = ws.get_mut() {
+            s.set_write_timeout(Some(std::time::Duration::from_millis(250)))?;
+        }
 
         // Best-effort: a missing tail just means no registration shows
         // up in the initial status / keyterms. Log fetch errors via
@@ -415,28 +448,19 @@ impl XPlaneWebBridge {
             port,
             read_ids: Arc::new(Mutex::new(read_ids)),
             command_ids: Arc::new(Mutex::new(command_ids)),
-            cached_values: Arc::new(Mutex::new(HashMap::new())),
-            last_gear_down: Arc::new(Mutex::new(true)),
+            read_names: STATE_DATAREFS
+                .iter()
+                .map(|s| (resolved[s.name].to_string(), s.name))
+                .collect(),
+            cached_values: Mutex::default(),
+            overrides: Default::default(),
+            delivery: Default::default(),
             req_id: Arc::new(Mutex::new(0)),
             ws: Arc::new(Mutex::new(ws)),
             tail_number,
         };
         bridge.subscribe_state()?;
         bridge.wait_for_initial_snapshot(timeout_secs)?;
-        let (heading_id, toe_brakes_id) = {
-            let ids = bridge.command_ids.lock().unwrap();
-            (ids[OVERRIDE_JOYSTICK_HEADING.name], ids[OVERRIDE_TOE_BRAKES.name])
-        };
-        bridge.send_message(json!({
-            "req_id": bridge.next_req_id(),
-            "type": "dataref_set_values",
-            "params": {
-                "datarefs": [
-                    { "id": heading_id, "value": 1 },
-                    { "id": toe_brakes_id, "value": 1 },
-                ]
-            }
-        }))?;
         Ok(bridge)
     }
 
@@ -451,6 +475,14 @@ impl XPlaneWebBridge {
 
     fn send_message(&self, payload: Value) -> Result<()> {
         let mut ws = self.ws.lock().unwrap();
+        if payload["type"] == "dataref_set_values" {
+            let id = payload["req_id"].as_i64().unwrap();
+            self.delivery
+                .lock()
+                .unwrap()
+                .pending
+                .insert(id, std::time::Instant::now());
+        }
         ws.send(Message::Text(payload.to_string()))?;
         Ok(())
     }
@@ -478,8 +510,7 @@ impl XPlaneWebBridge {
     fn wait_for_initial_snapshot(&self, timeout_secs: u64) -> Result<()> {
         use std::time::{Duration, Instant};
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-        let needed: std::collections::BTreeSet<String> =
-            STATE_DATAREFS.iter().map(|s| s.name.to_string()).collect();
+        let needed: std::collections::BTreeSet<_> = STATE_DATAREFS.iter().map(|s| s.name).collect();
         loop {
             if Instant::now() >= deadline {
                 let missing: Vec<_> = {
@@ -498,7 +529,7 @@ impl XPlaneWebBridge {
             }
             if { self.cached_values.lock().unwrap().len() } >= needed.len() {
                 let cache = self.cached_values.lock().unwrap();
-                if needed.iter().all(|n| cache.contains_key(n)) {
+                if needed.iter().all(|n| cache.contains_key(*n)) {
                     return Ok(());
                 }
             }
@@ -506,8 +537,11 @@ impl XPlaneWebBridge {
     }
 
     fn drain_pending(&self) -> Result<()> {
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
         loop {
+            // A continuous stream must not starve the live watchdog.
+            anyhow::ensure!(start.elapsed() < Duration::from_millis(250), "telemetry backlog");
             let msg_opt = {
                 let mut ws = self.ws.lock().unwrap();
                 set_stream_read_timeout(ws.get_mut(), Some(Duration::from_millis(1)))?;
@@ -539,25 +573,22 @@ impl XPlaneWebBridge {
         let msg_type = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match msg_type {
             "dataref_update_values" => {
-                let data = value.get("data").cloned().unwrap_or(Value::Null);
-                if let Some(map) = data.as_object() {
-                    let id_to_name: HashMap<String, String> = self
-                        .read_ids
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .map(|(name, id)| (id.to_string(), name.clone()))
-                        .collect();
-                    let mut cache = self.cached_values.lock().unwrap();
-                    for (raw_id, raw_value) in map {
-                        if let Some(name) = id_to_name.get(raw_id) {
-                            cache.insert(name.clone(), coerce_scalar(raw_value));
+                let data = value["data"].as_object().context("missing dataref update map")?;
+                merge_datarefs(&mut self.cached_values.lock().unwrap(), &self.read_names, data)?;
+            }
+            "result" => {
+                let success = value.get("success").and_then(|v| v.as_bool()) == Some(true);
+                if let Some(id) = value["req_id"].as_i64() {
+                    let mut d = self.delivery.lock().unwrap();
+                    if d.pending.remove(&id).is_some() {
+                        if success {
+                            d.ack = Some(id);
+                        } else {
+                            d.failed = Some(id);
                         }
                     }
                 }
-            }
-            "result" => {
-                if !value.get("success").and_then(|v| v.as_bool()).unwrap_or(true) {
+                if !success {
                     bail!("X-Plane web API returned failure: {}", value);
                 }
             }
@@ -568,6 +599,14 @@ impl XPlaneWebBridge {
 
     pub fn read_state(&self) -> Result<DynamicsState> {
         self.drain_pending()?;
+        {
+            let d = self.delivery.lock().unwrap();
+            anyhow::ensure!(d.failed.is_none(), "simulator write rejected");
+            anyhow::ensure!(
+                !d.pending.values().any(|t| t.elapsed().as_secs_f64() > 2.),
+                "simulator write acknowledgement timeout"
+            );
+        }
         let cache = self.cached_values.lock().unwrap();
         for spec in STATE_DATAREFS {
             if !cache.contains_key(spec.name) {
@@ -582,16 +621,13 @@ impl XPlaneWebBridge {
         let vh_ind = cache[VS_FPM.name];
         let y_agl_m = cache[Y_AGL_M.name];
         let sim_time = cache[SIM_TIME_S.name];
-        let on_ground = cache[ON_GROUND_0.name] >= 0.5 || y_agl_m <= 0.5;
+        let on_ground = cache[ON_GROUND_ANY.name] >= 0.5;
         let throttle = clamp(cache[THROTTLE_ALL.name], 0.0, 1.0);
         let flap_ratio = clamp(cache[FLAP_HANDLE_DEPLOY_RATIO.name], 0.0, 1.0);
         let gear_down = cache[GEAR_HANDLE_DOWN.name] >= 0.5;
-        drop(cache);
-        *self.last_gear_down.lock().unwrap() = gear_down;
 
         let position_ft = geodetic_offset_ft(lat_deg, lon_deg, self.georef);
         let ground_vel = Vec2::new(local_vx * M_TO_FT, -local_vz * M_TO_FT);
-        let cache = self.cached_values.lock().unwrap();
         Ok(DynamicsState {
             position_ft,
             altitude_ft: altitude_m * M_TO_FT,
@@ -617,45 +653,15 @@ impl XPlaneWebBridge {
     }
 
     pub fn write_commands(&self, commands: &ActuatorCommands) -> Result<()> {
-        // Flaps and parking brake arrive only when the setting changes
-        // (`CockpitSetting`). Re-sending the flap deployment, which lags
-        // the handle, every tick would freeze the flaps.
-        let flap_request = commands.flaps.map(flap_setting_to_ratio);
-        let last_gear = *self.last_gear_down.lock().unwrap();
-        let gear_down = commands.gear_down.unwrap_or(last_gear);
-        let brake = clamp(commands.brakes, 0.0, 1.0);
-        // Differential braking: left = brakes − pivot, right = brakes +
-        // pivot (each clamped to [0,1]). This keeps an asymmetry visible
-        // even at full symmetric brake — at brakes=1.0 with pivot=+0.4
-        // the right wheel saturates at 1.0 but the left drops to 0.6,
-        // giving the differential torque needed to pivot-in-place at a
-        // pose target. The older max-max formula saturated both wheels
-        // and erased the pivot.
-        let pivot = clamp(commands.pivot_brake, -1.0, 1.0);
-        let left_brake = clamp(brake - pivot, 0.0, 1.0);
-        let right_brake = clamp(brake + pivot, 0.0, 1.0);
-        let cmd_ids = self.command_ids.lock().unwrap();
-        let mut writes = vec![
-            json!({ "id": cmd_ids[YOKE_PITCH_RATIO.name], "value": clamp(commands.elevator, -1.0, 1.0) }),
-            json!({ "id": cmd_ids[YOKE_ROLL_RATIO.name], "value": clamp(commands.aileron, -1.0, 1.0) }),
-            json!({ "id": cmd_ids[YOKE_HEADING_RATIO.name], "value": clamp(commands.rudder, -1.0, 1.0) }),
-            json!({ "id": cmd_ids[THROTTLE_ALL.name], "value": clamp(commands.throttle, 0.0, 1.0) }),
-            json!({ "id": cmd_ids[GEAR_HANDLE_DOWN.name], "value": if gear_down { 1.0 } else { 0.0 } }),
-            json!({ "id": cmd_ids[LEFT_BRAKE_RATIO.name], "value": left_brake }),
-            json!({ "id": cmd_ids[RIGHT_BRAKE_RATIO.name], "value": right_brake }),
-        ];
-        if let Some(ratio) = flap_request {
-            writes.push(json!({ "id": cmd_ids[FLAP_HANDLE_REQUEST_RATIO.name], "value": clamp(ratio, 0.0, 1.0) }));
-        }
-        drop(cmd_ids);
-        self.send_message(json!({
-            "req_id": self.next_req_id(),
-            "type": "dataref_set_values",
-            "params": { "datarefs": writes }
-        }))?;
-        if let Some(ratio) = commands.parking_brake {
-            self.write_dataref_values(&[(PARKING_BRAKE_RATIO.name.to_string(), clamp(ratio, 0.0, 1.0))])?;
-        }
+        anyhow::ensure!(commands.finite(), "invalid control output");
+        let mut held = self.overrides.lock().unwrap();
+        let next = required_overrides(commands.axes);
+        let mut updates = override_changes(*held, next);
+        updates.extend(control_writes(commands));
+        // A partial transport failure must still trigger best-effort release.
+        *held = (held.0 || next.0, held.1 || next.1);
+        self.write_dataref_values(&updates)?;
+        *held = next;
         Ok(())
     }
 
@@ -701,40 +707,95 @@ impl XPlaneWebBridge {
             "type": "dataref_set_values",
             "params": { "datarefs": writes }
         }))?;
-        // Eagerly mirror the written values into the local cache so a
-        // read in the same tool-handler tick sees the just-written
-        // value, not whatever the last X-Plane delta happened to carry.
-        // The authoritative WS delta arrives ~10-50 ms later and will
-        // overwrite this — for the datarefs we actually write (radio
-        // frequency, parking brake, flap request, etc.) the written
-        // value is exactly what X-Plane then reflects back, so the
-        // eager update is correct by construction.
-        {
-            let mut cache = self.cached_values.lock().unwrap();
-            for (name, value) in updates {
-                cache.insert(name.clone(), *value);
-            }
-        }
+        // Observations only change on a simulator message.
         Ok(())
     }
 
+    pub fn release(&self) -> Result<()> {
+        self.release_unowned(crate::core::profiles::AxisSet::NONE)
+    }
+
+    /// While paused only surrender overrides. New ownership must wait
+    /// until the controller has a fresh observation and command.
+    pub(crate) fn release_unowned(&self, axes: crate::core::profiles::AxisSet) -> Result<()> {
+        let mut held = self.overrides.lock().unwrap();
+        let allowed = required_overrides(axes);
+        let next = (held.0 && allowed.0, held.1 && allowed.1);
+        let updates = override_changes(*held, next);
+        self.write_dataref_values(&updates)?;
+        *held = next;
+        Ok(())
+    }
     pub fn close(&self) {
-        let (heading_id, toe_brakes_id) = {
-            let ids = self.command_ids.lock().unwrap();
-            (ids[OVERRIDE_JOYSTICK_HEADING.name], ids[OVERRIDE_TOE_BRAKES.name])
-        };
-        let _ = self.send_message(json!({
-            "req_id": self.next_req_id(),
-            "type": "dataref_set_values",
-            "params": {
-                "datarefs": [
-                    { "id": heading_id, "value": 0 },
-                    { "id": toe_brakes_id, "value": 0 },
-                ]
-            }
-        }));
+        let _ = self.release();
         let _ = self.ws.lock().unwrap().close(None);
     }
+
+    pub fn delivery(&self) -> String {
+        let p = self.delivery.lock().unwrap();
+        format!(
+            "{} pending, last ack {:?}, failure {:?}",
+            p.pending.len(),
+            p.ack,
+            p.failed
+        )
+    }
+}
+
+#[derive(Default)]
+struct Delivery {
+    pending: HashMap<i64, std::time::Instant>,
+    ack: Option<i64>,
+    failed: Option<i64>,
+}
+
+fn required_overrides(axes: crate::core::profiles::AxisSet) -> (bool, bool) {
+    use crate::core::profiles::{Axis, AxisSet};
+    (axes.contains(Axis::Lateral), axes == AxisSet::ALL)
+}
+
+fn override_changes(before: (bool, bool), after: (bool, bool)) -> Vec<(String, f64)> {
+    [
+        (OVERRIDE_JOYSTICK_HEADING, before.0, after.0),
+        (OVERRIDE_TOE_BRAKES, before.1, after.1),
+    ]
+    .into_iter()
+    .filter(|(_, a, b)| a != b)
+    .map(|(s, _, b)| (s.name.to_string(), if b { 1. } else { 0. }))
+    .collect()
+}
+
+/// The only translation of guidance authority into simulator writes.
+pub fn control_writes(c: &ActuatorCommands) -> Vec<(String, f64)> {
+    use crate::core::profiles::Axis;
+    let mut writes = Vec::new();
+    let mut set = |s: DatarefSpec, v: f64| writes.push((s.name.to_string(), v));
+    if c.axes.contains(Axis::Lateral) {
+        set(YOKE_ROLL_RATIO, c.aileron.clamp(-1., 1.));
+        set(YOKE_HEADING_RATIO, c.rudder.clamp(-1., 1.));
+    }
+    if c.axes.contains(Axis::Vertical) {
+        set(YOKE_PITCH_RATIO, c.elevator.clamp(-1., 1.));
+        if let Some(gear) = c.gear_down {
+            set(GEAR_HANDLE_DOWN, if gear { 1. } else { 0. });
+        }
+        if let Some(f) = c.flaps {
+            set(FLAP_HANDLE_REQUEST_RATIO, flap_setting_to_ratio(f));
+        }
+        if let Some(b) = c.parking_brake {
+            set(PARKING_BRAKE_RATIO, b);
+        }
+    }
+    if c.axes.contains(Axis::Speed) {
+        set(THROTTLE_ALL, c.throttle.clamp(0., 1.));
+    }
+    // Differential braking combines lateral and vertical guidance. A
+    // speed hold alone must not claim either toe brake.
+    if c.axes == crate::core::profiles::AxisSet::ALL {
+        set(LEFT_BRAKE_RATIO, (c.brakes - c.pivot_brake).clamp(0., 1.));
+        set(RIGHT_BRAKE_RATIO, (c.brakes + c.pivot_brake).clamp(0., 1.));
+    }
+    writes
 }
 
 impl crate::llm::tools::ToolBridge for XPlaneWebBridge {
@@ -760,4 +821,42 @@ fn set_stream_read_timeout(
 ) -> Result<()> {
     if let MaybeTlsStream::Plain(s) = stream { s.set_read_timeout(timeout)? }
     Ok(())
+}
+
+impl crate::core::aircraft::AircraftOutput for XPlaneWebBridge {
+    fn capabilities(&self) -> crate::core::supervisor::Capabilities {
+        crate::core::supervisor::Capabilities::SIM
+    }
+    fn send(&self, c: &ActuatorCommands) -> Result<()> {
+        self.write_commands(c)
+    }
+    fn relinquish(&self) -> Result<()> {
+        self.release()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_sample_does_not_hide_other_changes_in_a_delta() {
+        let names = HashMap::from([
+            ("1".into(), "pitch"),
+            ("2".into(), "burning"),
+            ("3".into(), "roll"),
+        ]);
+        let mut cache = HashMap::from([("pitch", 2.), ("burning", 1.), ("roll", 3.)]);
+        let delta = json!({"1": null, "2": [false], "3": []});
+        assert!(merge_datarefs(&mut cache, &names, delta.as_object().unwrap()).is_err());
+        assert_eq!(cache, HashMap::from([("burning", 0.)]));
+
+        // The recovered sensors change again, but combustion stays off.
+        let recovery = json!({"1": 4., "3": 5.});
+        merge_datarefs(&mut cache, &names, recovery.as_object().unwrap()).unwrap();
+        assert_eq!(
+            cache,
+            HashMap::from([("pitch", 4.), ("burning", 0.), ("roll", 5.)])
+        );
+    }
 }

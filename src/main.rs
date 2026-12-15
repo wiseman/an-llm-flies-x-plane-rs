@@ -112,7 +112,7 @@ struct Cli {
     #[arg(long, default_value_t = 2.0)]
     status_interval_s: f64,
 
-    /// Guidance profile to engage at startup: "idle" or "pattern_fly".
+    /// Startup mode: observe (read-only), idle, pattern_fly, or dead_stick.
     #[arg(long, default_value = "idle")]
     engage_profile: String,
 

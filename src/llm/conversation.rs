@@ -322,8 +322,8 @@ pub fn run_conversation_loop(
 /// The receive loop both pilot brains share: wait for input, take it with
 /// everything else already queued (`coalesce_queued`), and hand each
 /// message to `handle` while marked busy. Busy covers the whole handling,
-/// tool calls included: the eval harness's SimClock only advances while
-/// idle, so `sleep(N)` stays anchored to sim time. Returns when `stop` is
+/// tool calls included. A fixed-latency eval advances before each response
+/// using the same gate for API and Claude Code pilots. Returns when `stop` is
 /// set or the queue closes.
 pub(crate) fn for_each_incoming(
     input_queue: &Receiver<IncomingMessage>,
@@ -339,11 +339,30 @@ pub(crate) fn for_each_incoming(
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
         };
         let _busy = LlmBusyGuard::new(bus);
-        for message in coalesce_queued(first, input_queue, tool_context) {
+        for message in coalesce_queued(first, input_queue) {
             if stop.load(Ordering::Acquire) {
                 return;
             }
-            handle(&message);
+            let replay = bus.and_then(|b| b.replay.as_ref());
+            if let Some(r) = replay {
+                r.turn(true);
+            }
+            tool_context.observe_revision();
+            if let Some(delay) = bus.and_then(|b| b.delay.as_ref()) {
+                delay.wait(stop);
+            }
+            if !stop.load(Ordering::Acquire) {
+                // Earlier queued messages may have taken a full model turn.
+                // Refresh the observation immediately before delivery.
+                if message.source == IncomingSource::Heartbeat {
+                    handle(&with_status(&message, tool_context));
+                } else {
+                    handle(&message);
+                }
+            }
+            if let Some(r) = replay {
+                r.turn(false);
+            }
         }
     }
 }
@@ -352,12 +371,11 @@ pub(crate) fn for_each_incoming(
 /// heartbeats merged into one that comes after the other messages.
 /// Heartbeats pile up while the LLM is busy on a long turn; replaying
 /// each would walk it through a series of stale snapshots. The heartbeat
-/// keeps every reason (so no phase change or completion is lost) and gets
-/// the status attached now, at delivery, so it's never stale.
+/// keeps every reason (so no phase change or completion is lost); the
+/// status is attached at delivery (`with_status`), so it's never stale.
 pub fn coalesce_queued(
     first: IncomingMessage,
     input_queue: &Receiver<IncomingMessage>,
-    tool_context: &ToolContext,
 ) -> Vec<IncomingMessage> {
     let mut queued = vec![first];
     queued.extend(input_queue.try_iter());
@@ -376,13 +394,15 @@ pub fn coalesce_queued(
             1 => String::new(),
             n => format!(" (merged {n} queued heartbeats)"),
         };
-        let status = crate::llm::tools::tool_get_status(tool_context, &serde_json::Map::new());
-        out.push(IncomingMessage::heartbeat(format!(
-            "{}{merged} | status={status}",
-            reasons.join("; ")
-        )));
+        out.push(IncomingMessage::heartbeat(format!("{}{merged}", reasons.join("; "))));
     }
     out
+}
+
+/// `heartbeat` with the status as it is right now.
+pub fn with_status(heartbeat: &IncomingMessage, tool_context: &ToolContext) -> IncomingMessage {
+    let status = crate::llm::tools::tool_get_status(tool_context, &serde_json::Map::new());
+    IncomingMessage::heartbeat(format!("{} | status={status}", heartbeat.text))
 }
 
 /// The `Active profiles: …` line appended to each LLM turn.
@@ -534,6 +554,9 @@ pub(crate) fn execute_tool_call(
     tool_context: &ToolContext,
     bus: Option<&SimBus>,
 ) -> ToolResult {
+    if let Some(rec) = bus.and_then(|b| b.replay.as_ref()) {
+        rec.event("ToolRequest", &format!("{name} {arguments}"));
+    }
     let result = dispatch_tool(name, arguments, tool_context);
     if let Some(counters) = tool_context.tool_counters.as_ref() {
         counters.record(name, result.ok);
@@ -549,7 +572,7 @@ pub(crate) fn execute_tool_call(
 /// Flips the bus `llm_busy` flag on for as long as this guard lives and
 /// clears it on drop — including when `?` unwinds through the HTTP
 /// call. The TUI polls the flag every frame to animate the waiting
-/// spinner, and the eval harness freezes sim time while it's set.
+/// spinner, and the eval harness uses it for pacing.
 pub(crate) struct LlmBusyGuard<'a> {
     bus: Option<&'a SimBus>,
 }
@@ -638,21 +661,22 @@ mod tests {
         tx.send(IncomingMessage::operator("how's it going?")).unwrap();
         tx.send(IncomingMessage::heartbeat("completed: taxi")).unwrap();
         let first = IncomingMessage::heartbeat("periodic check-in");
-        let out = coalesce_queued(first, &rx, &ctx);
+        let out = coalesce_queued(first, &rx);
         assert_eq!(out.len(), 2, "{out:?}");
         assert_eq!(out[0].source, IncomingSource::Operator);
         let hb = &out[1];
         assert_eq!(hb.source, IncomingSource::Heartbeat);
-        assert!(
-            hb.text.starts_with("periodic check-in; phase changed: final -> roundout; completed: taxi (merged 3 queued heartbeats) | status={"),
-            "{}",
-            hb.text
+        assert_eq!(
+            hb.text,
+            "periodic check-in; phase changed: final -> roundout; completed: taxi (merged 3 queued heartbeats)"
         );
         assert!(rx.try_recv().is_err(), "queue drained");
 
-        // A lone heartbeat gets its status attached at delivery too.
-        let lone = coalesce_queued(IncomingMessage::heartbeat("x"), &rx, &ctx);
+        // A lone heartbeat passes through; the status is attached at delivery.
+        let lone = coalesce_queued(IncomingMessage::heartbeat("x"), &rx);
         assert_eq!(lone.len(), 1);
-        assert!(lone[0].text.starts_with("x | status={"), "{}", lone[0].text);
+        assert_eq!(lone[0].text, "x");
+        let delivered = with_status(&lone[0], &ctx);
+        assert!(delivered.text.starts_with("x | status={"), "{}", delivered.text);
     }
 }

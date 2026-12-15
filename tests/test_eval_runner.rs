@@ -28,6 +28,7 @@ use xplane_pilot::llm::backend::{
 /// response flow into the shared `CacheStats`, so tests can drive the
 /// token-budget path.
 struct StubClient {
+    delay: Duration,
     scripted: Mutex<Vec<LlmResponse>>,
     call_count: Mutex<usize>,
     default: LlmResponse,
@@ -37,6 +38,7 @@ struct StubClient {
 impl StubClient {
     fn new(scripted: Vec<LlmResponse>) -> Self {
         Self {
+            delay: Duration::from_millis(1),
             scripted: Mutex::new(scripted),
             call_count: Mutex::new(0),
             default: empty_response(),
@@ -56,7 +58,7 @@ impl LlmBackend for StubClient {
         // loop never gets a chance to enforce its budgets between
         // turns. Production LLM calls take seconds, so a 1 ms sleep
         // here is still ~1000x faster than reality.
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(self.delay);
         *self.call_count.lock().unwrap() += 1;
         let mut s = self.scripted.lock().unwrap();
         let resp = if s.is_empty() {
@@ -331,4 +333,140 @@ fn tool_failures_are_counted_in_eval_result() {
         .expect("good tool recorded");
     assert_eq!(good.1.calls, 1);
     assert_eq!(good.1.failures, 0);
+}
+
+fn read_replay(result: &xplane_pilot::eval_runner::EvalResult) -> Value {
+    let html =
+        std::fs::read_to_string(result.summary_json.as_ref().unwrap().with_extension("html"))
+            .unwrap();
+    assert!(html.contains("Flight review"));
+    let payload = html
+        .split_once("id=\"data\">")
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    serde_json::from_str(payload).unwrap()
+}
+
+#[test]
+fn fixed_latency_charges_one_delay_per_message_and_records_tools() {
+    use xplane_pilot::eval_runner::PilotLatency;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = make_eval_config(&tmp, "delayed");
+    cfg.latency = PilotLatency::Fixed(2.5);
+    let backend = StubClient::new(vec![
+        tool_call("get_status", json!({}), "status"),
+        tool_call(
+            "mission_complete",
+            json!({"success":true,"summary":"</script><script>bad()"}),
+            "done",
+        ),
+    ]);
+    let result = run_eval_with_brain(
+        load_default_config_bundle(),
+        cfg,
+        kwhp_resolved(),
+        PilotBrain::Api(Arc::new(backend)),
+    )
+    .unwrap();
+    let data = read_replay(&result);
+    assert!((result.sim_duration_s - 2.6).abs() < 1e-6);
+    assert_eq!(data[0]["latency"]["fixed"], 2.5);
+    assert_eq!(data[1]["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(data[1]["turns"][0]["end"], result.sim_duration_s);
+    let frames = data[1]["frames"].as_array().unwrap();
+    assert_eq!(frames.last().unwrap()["t"], result.sim_duration_s);
+    assert!(frames.windows(2).all(|w| w[0]["t"].as_f64() < w[1]["t"].as_f64()));
+    assert!(data[1]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| { e["kind"] == "ToolCall" && e["t"] == result.sim_duration_s }));
+    assert!(data[0]["outcome"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("</script>"));
+}
+
+#[test]
+fn fixed_delay_can_outlast_the_flight_without_dispatching() {
+    use xplane_pilot::eval_runner::PilotLatency;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = make_eval_config(&tmp, "late");
+    cfg.latency = PilotLatency::Fixed(20.);
+    cfg.max_sim_seconds = 1.;
+    let backend = Arc::new(StubClient::new(vec![]));
+    let result = run_eval_with_brain(
+        load_default_config_bundle(),
+        cfg,
+        kwhp_resolved(),
+        PilotBrain::Api(backend.clone()),
+    )
+    .unwrap();
+    assert_eq!(result.outcome.source, OutcomeSource::TimeoutSim);
+    assert_eq!(backend.calls(), 0);
+}
+
+#[test]
+fn measured_latency_advances_during_a_slow_pilot_call() {
+    use xplane_pilot::eval_runner::PilotLatency;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = make_eval_config(&tmp, "measured");
+    cfg.latency = PilotLatency::Measured;
+    cfg.dt = 0.02;
+    let mut backend = StubClient::new(vec![tool_call(
+        "mission_complete",
+        json!({"success": true,"summary":"done"}),
+        "done",
+    )]);
+    backend.delay = Duration::from_millis(130);
+    let result = run_eval_with_brain(
+        load_default_config_bundle(),
+        cfg,
+        kwhp_resolved(),
+        PilotBrain::Api(Arc::new(backend)),
+    )
+    .unwrap();
+    assert_eq!(result.outcome.source, OutcomeSource::LlmReport);
+    assert!(
+        result.sim_duration_s >= 0.06 && result.sim_duration_s <= result.wall_duration_s + 0.02
+    );
+    let data = read_replay(&result);
+    assert!(data[1]["turns"][0]["wall"].as_f64().unwrap() >= 0.12);
+}
+
+#[test]
+fn engine_out_is_physical_even_before_the_pilot_responds() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = make_eval_config(&tmp, "engine-out");
+    let mut scenario: xplane_pilot::eval_scenario::Scenario =
+        serde_yaml_ng::from_str(include_str!("../evals/deadstick/DS1-short-final.yaml")).unwrap();
+    scenario.checks.clear();
+    cfg.scenario = Some(scenario);
+    cfg.max_sim_seconds = 4.;
+    let backend = StubClient::new(vec![
+        tool_call("get_status", json!({}), "status"),
+        tool_call("sleep", json!({}), "sleep"),
+    ]);
+    let result = run_eval_with_brain(
+        load_default_config_bundle(),
+        cfg,
+        kwhp_resolved(),
+        PilotBrain::Api(Arc::new(backend)),
+    )
+    .unwrap();
+    let data = read_replay(&result);
+    assert!(data[1]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| { e["text"].as_str().unwrap().contains("\"engine_rpm\":0") }));
+    let frames = data[1]["frames"].as_array().unwrap();
+    assert!(frames.iter().all(|f| f["power"] == 0.0));
+    let initial = &data[1]["plans"][frames[0]["plan"].as_u64().unwrap() as usize];
+    assert_eq!(initial["capabilities"]["power"], false);
+    assert_eq!(initial["profiles"], json!(["emergency_glide"]));
+    assert!(frames.last().unwrap()["ias"].as_f64().unwrap() < 74.);
 }

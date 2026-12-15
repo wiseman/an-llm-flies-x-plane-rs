@@ -43,7 +43,6 @@ pub fn airborne_state(track_deg: f64, ias: f64) -> AircraftState {
         s.track_deg = track_deg;
         s.heading_deg = track_deg;
         s.ias_kt = ias;
-        s.tas_kt = ias;
         s.gs_kt = ias;
         s.ground_velocity_ft_s = heading_to_vector(track_deg, ias * KT_TO_FPS);
     })
@@ -99,6 +98,7 @@ pub fn make_eval_config(tmp: &TempDir, stem: &str) -> EvalConfig {
         max_turns: 40,
         max_output_tokens: 0,
         max_sim_seconds: 120.0,
+        latency: Default::default(),
         dt: 0.2,
         heartbeat_interval_s: 30.0,
         output_dir: tmp.path().to_path_buf(),

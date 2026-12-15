@@ -200,6 +200,19 @@ pub struct CompiledDelta {
 }
 
 impl CompiledDelta {
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_none()
+            && self.directives.is_empty()
+            && self.pattern.is_none()
+            && self.constraints.is_empty()
+            && self.reports.is_empty()
+            && self.release.is_empty()
+            && self.cancel.is_empty()
+            && !self.replace
+            && !self.go_around
+            && self.permits.is_empty()
+    }
+
     /// The pattern runway the pilot's reference frame should follow: the
     /// first pattern step's, else the live-pattern edit's.
     pub fn reference_pattern(&self) -> Option<&RPattern> {
@@ -227,7 +240,7 @@ pub fn compile(delta: &PlanDelta, r: &mut Resolver, base: &ConfigBundle) -> Resu
     let pattern = delta.pattern.as_ref().map(|p| compile_pattern(p, r, base)).transpose()?;
     let constraints = delta.constraints.iter().map(|c| compile_constraint(c, r)).collect::<Result<Vec<_>>>()?;
     let reports = delta.reports.iter().map(|c| compile_report(c, r)).collect::<Result<Vec<_>>>()?;
-    Ok(CompiledDelta {
+    let compiled = CompiledDelta {
         steps,
         directives,
         pattern,
@@ -238,7 +251,9 @@ pub fn compile(delta: &PlanDelta, r: &mut Resolver, base: &ConfigBundle) -> Resu
         replace: delta.replace,
         go_around: delta.go_around,
         permits: delta.permits.clone(),
-    })
+    };
+    crate::core::supervisor::validate_delta(&compiled, base)?;
+    Ok(compiled)
 }
 
 fn opt_cond(c: &Option<Cond>, r: &mut Resolver) -> Result<Option<RCond>> {

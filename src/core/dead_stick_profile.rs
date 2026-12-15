@@ -32,8 +32,10 @@ use crate::core::profiles::{
 };
 use crate::core::safety_monitor::SafetyMonitor;
 use crate::core::spatial::{LabeledLeg, SpatialOverlay};
+use crate::guidance::dead_stick::final_slip;
+use crate::guidance::flare_profile::Roundout;
 use crate::guidance::geo::orbit_target_world_ft;
-use crate::guidance::lateral::L1PathFollower;
+use crate::guidance::lateral::{slip_fade, L1PathFollower};
 use crate::guidance::pattern_manager::{
     build_pattern_geometry, PatternGeometry,
 };
@@ -122,6 +124,8 @@ pub struct DeadStickLandingProfile {
     ground_contact_s: f64,
     /// Highest flap setting commanded so far on base/final.
     flaps_committed: i32,
+    /// Disabled only in the forecast sensitivity run.
+    allow_slip: bool,
     /// Runway-frame coords of the Low Key fix (abeam touchdown on the
     /// pattern side). Cached for `low_key_runway_ft()`.
     low_key_runway_ft: Vec2,
@@ -143,12 +147,80 @@ pub struct DeadStickLandingProfile {
     capture_phase_low: FlightPhase,
 }
 
+/// Coordinates and height must always belong to the same candidate.
+pub fn candidate_state(config: &ConfigBundle, source: &AircraftState) -> AircraftState {
+    let frame = RunwayFrame::new(config.airport.runway.clone());
+    let mut s = source.clone();
+    super::state_estimator::change_reference(&mut s, config, &frame, config.airport.field_elevation_ft);
+    s
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GlideForecast {
+    pub along_ft: f64,
+    /// Alternate touchdown station with no intentional slip. This is
+    /// a sensitivity check, not a guaranteed upper bound.
+    pub without_slip_along_ft: Option<f64>,
+    pub lateral_ft: f64,
+    pub impact_fpm: f64,
+    pub on_pavement: bool,
+    pub elapsed_s: f64,
+}
+
+/// Bounded simulation outside the control lock. An estimate for this exact
+/// entry, no wind or obstacles. Never treat the direct range as a forecast.
+pub fn forecast(config: &ConfigBundle, state: &AircraftState) -> Option<GlideForecast> {
+    let (mut predicted, used_slip) = forecast_once(config, state, true)?;
+    if used_slip {
+        predicted.without_slip_along_ft =
+            forecast_once(config, state, false).map(|(alt, _)| alt.along_ft);
+    }
+    Some(predicted)
+}
+
+fn forecast_once(
+    config: &ConfigBundle,
+    state: &AircraftState,
+    allow_slip: bool,
+) -> Option<(GlideForecast, bool)> {
+    use crate::core::mission_manager::PilotCore;
+    use crate::sim::simple_dynamics::SimpleAircraftModel;
+    let model = SimpleAircraftModel::new(config.clone(), Vec2::ZERO);
+    let mut raw = crate::plan::preview::raw_from_state(state);
+    raw.throttle_pos = 0.;
+    let mut core = PilotCore::new(config.clone());
+    let frame = core.runway_frame.clone();
+    let mut profile = DeadStickLandingProfile::new(config.clone(), frame.clone(), state);
+    profile.allow_slip = allow_slip;
+    core.engage_profile(Box::new(profile)).ok()?;
+    let mut used_slip = false;
+    for _ in 0..4500 {
+        let (_, cmd) = core.update(&raw, 0.2);
+        used_slip |= cmd.slip.abs() > 0.01;
+        if let Some(impact_fpm) = model.step(&mut raw, &cmd, 0.2) {
+            let rf = frame.to_runway_frame(raw.position_ft);
+            let prediction = GlideForecast {
+                without_slip_along_ft: None,
+                along_ft: rf.x - frame.runway.displaced_threshold_ft,
+                lateral_ft: rf.y,
+                impact_fpm,
+                on_pavement: frame.on_runway_surface(raw.position_ft, 0.),
+                elapsed_s: raw.time_s,
+            };
+            return Some((prediction, used_slip));
+        }
+    }
+    None
+}
+
 impl DeadStickLandingProfile {
     pub fn new(
         config: ConfigBundle,
         runway_frame: RunwayFrame,
         state: &AircraftState,
     ) -> Self {
+        let candidate = candidate_state(&config, state);
+        let state = &candidate;
         let pattern = build_pattern_geometry(
             &runway_frame,
             DEAD_STICK_PATTERN_OFFSET_FT,
@@ -179,14 +251,7 @@ impl DeadStickLandingProfile {
         // downwind leg and forces a costly recapture. In that case,
         // route direct to the base-turn entry and join Base — saves
         // ~3000 ft of glide path and the alignment turn at LowKey.
-        let aircraft_runway = if state.runway_x_ft.is_some() && state.runway_y_ft.is_some() {
-            Vec2::new(
-                state.runway_x_ft.unwrap_or(0.0),
-                state.runway_y_ft.unwrap_or(0.0),
-            )
-        } else {
-            runway_frame.to_runway_frame(state.position_ft)
-        };
+        let aircraft_runway = runway_frame.to_runway_frame(state.position_ft);
         let on_pattern_side = side_sign * aircraft_runway.y > 0.0;
         let far_behind_base_turn = aircraft_runway.x <= pattern.base_turn_x_ft - 500.0;
         let high_altitude =
@@ -216,7 +281,10 @@ impl DeadStickLandingProfile {
         let phase = decide_entry_phase(state, &runway_frame, &pattern);
 
         Self {
-            mode_manager: ModeManager::new(config.clone()),
+            mode_manager: ModeManager {
+                config: config.clone(),
+                roundout: Roundout::DeadStick,
+            },
             safety_monitor: SafetyMonitor::new(config.clone()),
             lateral_guidance: L1PathFollower::new(),
             pattern,
@@ -225,6 +293,7 @@ impl DeadStickLandingProfile {
             last_safety_reason: None,
             ground_contact_s: 0.0,
             flaps_committed: 0,
+            allow_slip: true,
             low_key_runway_ft,
             low_key_world_ft,
             spiral_center_world_ft,
@@ -401,6 +470,14 @@ impl DeadStickLandingProfile {
                     perf.vbg_kt
                 };
                 let flaps = self.energy_flaps(state, FlightPhase::Final);
+                let slip = if self.allow_slip {
+                    final_slip(&self.config, state)
+                } else {
+                    0.0
+                };
+                // Offset the slip's side force before the track loop has
+                // to correct a lateral displacement. Fade with the rudder.
+                let bank_cmd = bank_cmd - 8.0 * slip * slip_fade(state.alt_agl_ft);
                 GuidanceTargets {
                     lateral_mode: LateralMode::PathFollow,
                     vertical_mode: VerticalMode::PitchForAirspeed,
@@ -409,6 +486,7 @@ impl DeadStickLandingProfile {
                     target_heading_deg: Some(course),
                     target_path: Some(leg),
                     target_speed_kt: Some(target_speed),
+                    slip: Some(slip),
                     glidepath: Some(glidepath),
                     throttle_limit: Some((0.0, 0.0)),
                     flaps_cmd: Some(flaps),
@@ -421,8 +499,7 @@ impl DeadStickLandingProfile {
                     self.pattern.final_leg,
                     bank_limit.min(8.0),
                 );
-                let pitch_cmd = 1.5
-                    + ((self.config.flare.roundout_height_ft - state.landing_agl_ft()).max(0.0)) * 0.08;
+                let pitch_cmd = self.mode_manager.roundout.pitch_deg(&self.config.flare, state);
                 GuidanceTargets {
                     lateral_mode: LateralMode::PathFollow,
                     vertical_mode: VerticalMode::PitchHold,
@@ -444,7 +521,14 @@ impl DeadStickLandingProfile {
                 );
                 GuidanceTargets {
                     lateral_mode: LateralMode::PathFollow,
-                    vertical_mode: VerticalMode::FlareTrack,
+                    // During the contact debounce, stop pulling for a
+                    // flare on the wheels. Resume if they lift again.
+                    vertical_mode: if state.on_ground {
+                        VerticalMode::PitchHold
+                    } else {
+                        VerticalMode::FlareTrack
+                    },
+                    target_pitch_deg: state.on_ground.then_some(0.0),
                     target_path: Some(self.pattern.final_leg),
                     target_bank_deg: Some(bank_cmd),
                     target_track_deg: Some(desired_track),
@@ -513,6 +597,13 @@ impl DeadStickLandingProfile {
 impl GuidanceProfile for DeadStickLandingProfile {
     fn name(&self) -> &'static str {
         "dead_stick_landing"
+    }
+
+    fn preemption(&self) -> Result<(), String> {
+        Err(
+            "emergency landing active; only operator takeover or internal handoff may displace it"
+                .into(),
+        )
     }
 
     fn owns(&self) -> AxisSet {
@@ -629,6 +720,7 @@ impl GuidanceProfile for DeadStickLandingProfile {
     fn spatial_overlay(&self) -> Option<SpatialOverlay> {
         Some(SpatialOverlay {
             runway: Some(self.runway_frame.runway.clone()),
+            roundout: (self.phase == FlightPhase::Final).then_some(self.mode_manager.roundout),
             pattern_legs: vec![LabeledLeg::new("FINAL", self.pattern.final_leg)],
             active_pattern_leg: (self.phase == FlightPhase::Final).then_some(0),
             ..Default::default()
@@ -692,7 +784,7 @@ impl GuidanceProfile for DeadStickLandingProfile {
                 eta_s: None,
             }),
             FlightPhase::Final => {
-                let target_agl = self.config.flare.roundout_height_ft;
+                let target_agl = self.mode_manager.roundout_height_ft(state);
                 let descent_remaining_ft = (state.landing_agl_ft() - target_agl).max(0.0);
                 let eta = if state.vs_fpm < -10.0 {
                     let descent_fps = (-state.vs_fpm) / 60.0;
@@ -736,14 +828,7 @@ pub(crate) fn decide_entry_phase(
     runway_frame: &RunwayFrame,
     pattern: &PatternGeometry,
 ) -> FlightPhase {
-    let need_projection = state.runway_x_ft.is_none() || state.runway_y_ft.is_none();
-    let projected = need_projection.then(|| runway_frame.to_runway_frame(state.position_ft));
-    let rx = state
-        .runway_x_ft
-        .unwrap_or_else(|| projected.expect("projection computed when needed").x);
-    let ry = state
-        .runway_y_ft
-        .unwrap_or_else(|| projected.expect("projection computed when needed").y);
+    let Vec2 { x: rx, y: ry } = runway_frame.to_runway_frame(state.position_ft);
     let side_sign = match runway_frame.runway.traffic_side {
         TrafficSide::Left => -1.0,
         TrafficSide::Right => 1.0,

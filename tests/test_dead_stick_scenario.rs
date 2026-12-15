@@ -3,15 +3,8 @@
 //! Wires up `SimpleAircraftModel` + `PilotCore` + `DeadStickLandingProfile` at
 //! a chosen airborne starting state, then drives the same update/step loop the
 //! `ScenarioRunner` uses, watching for touchdown and recording throttle commands.
-//! Asserts *control behavior* — phase progression, throttle pinned at zero,
-//! touching down on the runway — not glide physics.
-//!
-//! Scope: only the "engaged on short final" case is exercised here. The
-//! simple-dynamics drag model (linear in IAS, tuned for powered flight)
-//! decays airspeed to zero within ~30 seconds of throttle-off flight, so
-//! sustained gliding through a full pattern (Downwind → Base → Final) is
-//! not faithfully modeled in this backend. Those scenarios are validated
-//! live in X-Plane.
+//! These are controller regressions. The simple model's pre-clamp impact
+//! speed and rollout distances are specific to its glide and ground models.
 
 use xplane_pilot::config::{load_default_config_bundle, ConfigBundle};
 use xplane_pilot::core::dead_stick_profile::{
@@ -30,6 +23,8 @@ struct DeadStickResult {
     phases_seen: Vec<FlightPhase>,
     touchdown_runway_x_ft: Option<f64>,
     touchdown_centerline_ft: Option<f64>,
+    impact_fpm: Option<f64>,
+    stop_x_ft: f64,
     /// True iff every actuator throttle command across the run was ≤ 0.001.
     /// Catches a profile bug that lets throttle leak above zero.
     throttle_stayed_zero: bool,
@@ -106,7 +101,7 @@ fn run_dead_stick_scenario(
     let mut phases_seen: Vec<FlightPhase> = Vec::new();
     let mut touchdown_runway_x_ft: Option<f64> = None;
     let mut touchdown_centerline_ft: Option<f64> = None;
-    let mut prev_airborne = !raw_state.on_ground;
+    let mut impact_fpm = None;
     let mut throttle_stayed_zero = true;
     let mut max_throttle_cmd = 0.0_f64;
     let mut max_pre_final_ias_kt = 0.0_f64;
@@ -143,14 +138,14 @@ fn run_dead_stick_scenario(
                 raw_state.roll_deg,
             );
         }
-        model.step(&mut raw_state, &commands, dt);
+        let impact = model.step(&mut raw_state, &commands, dt);
 
-        if prev_airborne && raw_state.on_ground && touchdown_runway_x_ft.is_none() {
+        if impact.is_some() && touchdown_runway_x_ft.is_none() {
+            impact_fpm = impact;
             let td = runway_frame.to_runway_frame(raw_state.position_ft);
             touchdown_runway_x_ft = Some(td.x);
             touchdown_centerline_ft = Some(td.y);
         }
-        prev_airborne = !raw_state.on_ground;
 
         if phase == FlightPhase::TaxiClear {
             break;
@@ -170,6 +165,8 @@ fn run_dead_stick_scenario(
         phases_seen,
         touchdown_runway_x_ft,
         touchdown_centerline_ft,
+        impact_fpm,
+        stop_x_ft: runway_frame.to_runway_frame(raw_state.position_ft).x,
         throttle_stayed_zero,
         max_throttle_cmd,
         max_pre_final_ias_kt,
@@ -582,4 +579,55 @@ fn dead_stick_far_out_on_pattern_side_lands_on_runway() {
         result.max_pre_final_ias_kt,
         vbg_kt
     );
+}
+
+#[test]
+fn high_final_over_displaced_threshold() {
+    let mut cfg = load_default_config_bundle();
+    cfg.airport.runway.displaced_threshold_ft = 479.0;
+    cfg.airport.runway.width_ft = 75.0;
+    cfg.airport.runway.length_ft = 4124.0;
+    for (distance, height) in [(2800., 600.), (2500., 640.), (2600., 665.), (3600., 625.)] {
+        let result = run_dead_stick_scenario(
+            cfg.clone(),
+            Vec2::new(479.0 - distance, 0.0),
+            height,
+            0.0,
+            68.0,
+            -1.5,
+            150.0,
+        );
+        let touchdown = result.touchdown_runway_x_ft.unwrap() - cfg.airport.runway.displaced_threshold_ft;
+        assert!((0.0..1600.0).contains(&touchdown), "{result:?}");
+        assert!(result.touchdown_centerline_ft.unwrap().abs() < 15., "{result:?}");
+        assert!(result.throttle_stayed_zero);
+        assert!((-320.0..0.0).contains(&result.impact_fpm.unwrap()), "{result:?}");
+        assert!(result.stop_x_ft < cfg.airport.runway.length_ft - 1500., "{result:?}");
+        assert_eq!(result.final_phase, FlightPhase::Rollout);
+    }
+}
+
+#[test]
+fn forecast_exposes_dependence_on_slip_drag() {
+    use xplane_pilot::core::dead_stick_profile::forecast;
+    let cfg = load_default_config_bundle();
+    let frame = RunwayFrame::new(cfg.airport.runway.clone());
+    let mut s = xplane_pilot::types::AircraftState::synthetic_default();
+    s.runway_x_ft = Some(-2500.);
+    s.position_ft = frame.to_world_frame(Vec2::new(-2500., 0.));
+    s.alt_agl_ft = 640.;
+    s.alt_msl_ft = cfg.airport.field_elevation_ft + s.alt_agl_ft;
+    s.ias_kt = 68.;
+    s.gs_kt = s.ias_kt;
+    s.ground_velocity_ft_s = heading_to_vector(0., s.gs_kt * KT_TO_FPS);
+    s.pitch_deg = -1.5;
+    let high = forecast(&cfg, &s).unwrap();
+    assert!(high.without_slip_along_ft.unwrap() > high.along_ft + 250., "{high:?}");
+
+    s.alt_agl_ft = 100.;
+    s.alt_msl_ft = cfg.airport.field_elevation_ft + s.alt_agl_ft;
+    s.runway_x_ft = Some(-200.);
+    s.position_ft = frame.to_world_frame(Vec2::new(-200., 0.));
+    let low = forecast(&cfg, &s).unwrap();
+    assert!(low.without_slip_along_ft.is_none());
 }

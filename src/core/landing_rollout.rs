@@ -500,6 +500,9 @@ impl GuidanceProfile for LandingRolloutProfile {
         };
         if !self.power_available {
             guidance.throttle_limit = Some((0.0, 0.0));
+            if !state.on_ground {
+                guidance.brakes = 0.0;
+            }
         }
         // Release on the first TaxiClear tick: to the planned arrival taxi
         // when the exit was flown, otherwise to idle.

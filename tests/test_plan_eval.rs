@@ -127,6 +127,7 @@ fn a1_scripted_pilot_extends_and_turns_base_on_the_call() {
         max_turns: 200,
         max_output_tokens: 0,
         max_sim_seconds: 1200.0,
+        latency: Default::default(),
         dt: 0.2,
         heartbeat_interval_s: 300.0,
         output_dir: tmp.path().to_path_buf(),

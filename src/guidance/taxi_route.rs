@@ -262,8 +262,8 @@ pub enum TaxiGoal<'a> {
 /// A planned taxi and what its start and goal resolved to.
 pub struct PlannedTaxi {
     pub plan: TaxiPlan,
-    /// The start is on runway pavement.
-    pub on_runway: bool,
+    /// Both ends of the runway under the aircraft at the start, if any.
+    pub start_runway: Option<[String; 2]>,
     /// Runway goals: a point just inside the active zone past the chosen
     /// hold-short, for orientation notes.
     pub face_toward_latlon: Option<(f64, f64)>,
@@ -302,7 +302,8 @@ pub fn plan_from(
     if graph.nodes.is_empty() {
         bail!("airport {} has no taxi network in apt.dat", airport);
     }
-    let on_runway = position_on_runway(conn, airport, start.lat, start.lon);
+    let start_runway = runway_at_position(conn, airport, start.lat, start.lon);
+    let on_runway = start_runway.is_some();
     let start_id = start_node(graph, start.lat, start.lon, start.heading_deg, on_runway)?;
     if on_runway {
         let n = &graph.nodes[&start_id];
@@ -335,8 +336,12 @@ pub fn plan_from(
         .map(|e| e.name.as_str())
         .collect();
     let mut runway_ok = via_cleared.clone();
-    if on_runway {
-        runway_ok.extend(runway_underfoot(graph, start.lat, start.lon));
+    if let Some(ends) = &start_runway {
+        runway_ok.extend(
+            graph.edges.iter()
+                .filter(|e| e.category == "runway" && ends.iter().any(|end| edge_named(e, end)))
+                .map(|e| e.name.as_str()),
+        );
     }
     let forbidden_directional = forbid_backward_runway_traversals(graph, start.heading_deg, &via_cleared);
     let discouraged = uncleared_runway_edges(graph, &runway_ok);
@@ -359,24 +364,7 @@ pub fn plan_from(
         }
     }
     via_runways.sort();
-    Ok(PlannedTaxi { plan, on_runway, face_toward_latlon, parking, via_runways })
-}
-
-/// The runway edge name ("16R/34L") nearest (`lat`, `lon`): the runway
-/// an aircraft on runway pavement is on.
-fn runway_underfoot(graph: &TaxiGraph, lat: f64, lon: f64) -> Option<&str> {
-    graph
-        .edges
-        .iter()
-        .filter(|e| e.category == "runway")
-        .filter_map(|e| {
-            let a = graph.nodes.get(&e.from_node)?;
-            let b = graph.nodes.get(&e.to_node)?;
-            let d = point_to_segment_m(lat, lon, a.latitude_deg, a.longitude_deg, b.latitude_deg, b.longitude_deg);
-            Some((e.name.as_str(), d))
-        })
-        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal))
-        .map(|(name, _)| name)
+    Ok(PlannedTaxi { plan, start_runway, face_toward_latlon, parking, via_runways })
 }
 
 /// True when a clearance's taxiway `name` names `edge`: its own name, or,
@@ -1022,55 +1010,32 @@ fn point_to_segment_m(plat: f64, plon: f64, alat: f64, alon: f64, blat: f64, blo
     (cx * cx + cy * cy).sqrt()
 }
 
-/// True when `(lat, lon)` lies on the paved footprint of any runway at
-/// the given airport — perpendicular distance to the centerline segment
-/// no greater than half the runway width. `plan_from` uses it to decide
-/// whether a big-turn lead-in risks a runway backtaxi (only possible when
-/// the aircraft is actually on a runway) versus an innocent ramp
-/// pirouette.
-///
-/// Returns `false` if the airport has no runways in the parquet view,
-/// or if the query errors. The caller treats that as "not on a runway"
-/// and skips the backtaxi guard — the alternative (refusing every taxi
-/// at an airport with no runway data) is worse than the risk of missing
-/// the guard in an edge case.
-pub fn position_on_runway(
+/// Identify the runway under the aircraft so leaving its protected
+/// area does not grant permission to enter another runway.
+fn runway_at_position(
     conn: &Connection,
     airport_ident: &str,
     lat: f64,
     lon: f64,
-) -> bool {
-    let mut stmt = match conn.prepare(
-        "SELECT le_latitude_deg, le_longitude_deg, \
-                he_latitude_deg, he_longitude_deg, width_ft \
-         FROM runways \
-         WHERE airport_ident = ? AND closed = 0",
-    ) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let rows = stmt.query_map([airport_ident], |r| {
-        Ok((
-            r.get::<_, f64>(0)?,
-            r.get::<_, f64>(1)?,
-            r.get::<_, f64>(2)?,
-            r.get::<_, f64>(3)?,
-            r.get::<_, f64>(4)?,
-        ))
-    });
-    let rows = match rows {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
-    for row in rows.flatten() {
-        let (le_lat, le_lon, he_lat, he_lon, width_ft) = row;
-        let d_m = point_to_segment_m(lat, lon, le_lat, le_lon, he_lat, he_lon);
-        let half_width_m = width_ft * 0.3048 * 0.5;
-        if d_m <= half_width_m {
-            return true;
-        }
-    }
-    false
+) -> Option<[String; 2]> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT le_latitude_deg, le_longitude_deg, he_latitude_deg, he_longitude_deg,
+                width_ft, le_ident, he_ident
+         FROM runways WHERE airport_ident = ? AND closed = 0",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([airport_ident], |r| {
+            let distance = point_to_segment_m(lat, lon, r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            let half_width = r.get::<_, f64>(4)? * 0.3048 * 0.5;
+            Ok((distance, half_width, [r.get(5)?, r.get(6)?]))
+        })
+        .ok()?;
+    rows.flatten()
+        .filter(|(distance, half_width, _)| distance <= half_width)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, _, ends)| ends)
 }
 
 /// "Taxi to runway X" = hold short of X. Picks a node on the approach

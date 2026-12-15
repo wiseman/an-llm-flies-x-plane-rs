@@ -538,3 +538,59 @@ fn base_transitions_near_end_of_leg() {
         FlightPhase::Final
     );
 }
+
+#[test]
+fn roundout_depends_on_sink_and_approach_configuration() {
+    use xplane_pilot::guidance::flare_profile::Roundout;
+    let (_, mm, pattern, rm, safe) = fixtures();
+    let mut glide = mm.clone();
+    glide.roundout = Roundout::DeadStick;
+    let mut s = state_with(|s| {
+        s.alt_agl_ft = 5.;
+        s.alt_radio_agl_ft = Some(17.);
+        s.ias_kt = 62.;
+        s.flap_index = 30;
+        s.vs_fpm = -360.;
+    });
+    let phase = |state: &xplane_pilot::types::AircraftState, safety: &SafetyStatus| {
+        update(
+            &mm,
+            FlightPhase::Final,
+            state,
+            &rm,
+            &pattern,
+            safety,
+            false,
+            false,
+            false,
+            false,
+        )
+    };
+    assert_eq!(mm.roundout_height_ft(&s), 14.);
+    assert_eq!(glide.roundout_height_ft(&s), 20.);
+    assert_eq!(phase(&s, &safe), FlightPhase::Final);
+    s.alt_radio_agl_ft = Some(14.);
+    assert_eq!(phase(&s, &safe), FlightPhase::Roundout);
+    s.flap_index = 20;
+    assert_eq!(mm.roundout_height_ft(&s), 20.);
+    s.flap_index = 30;
+    s.alt_radio_agl_ft = Some(18.);
+    s.vs_fpm = -500.;
+    assert_eq!(mm.roundout_height_ft(&s), 18.75);
+    assert_eq!(glide.roundout_height_ft(&s), 20.);
+    assert_eq!(phase(&s, &safe), FlightPhase::Roundout);
+
+    s.alt_radio_agl_ft = Some(22.);
+    s.vs_fpm = -900.;
+    assert_eq!(mm.roundout_height_ft(&s), 22.5);
+    assert_eq!(glide.roundout_height_ft(&s), 22.5);
+    assert_eq!(phase(&s, &safe), FlightPhase::Roundout);
+    s.vs_fpm = -1800.;
+    assert_eq!(mm.roundout_height_ft(&s), 25.);
+    assert_eq!(glide.roundout_height_ft(&s), 25.);
+    let monitor = xplane_pilot::core::safety_monitor::SafetyMonitor::new(mm.config.clone());
+    assert_eq!(
+        phase(&s, &monitor.evaluate(&s, FlightPhase::Final)),
+        FlightPhase::GoAround
+    );
+}

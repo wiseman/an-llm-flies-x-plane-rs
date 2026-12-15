@@ -30,6 +30,8 @@ pub struct SpatialOverlay {
     /// Runway the profile is flying against (pattern, landing, rollout,
     /// takeoff). `None` lets the pilot's reference runway stand in.
     pub runway: Option<Runway>,
+    /// The active final approach supplies the same gate as its phase machine.
+    pub roundout: Option<crate::guidance::flare_profile::Roundout>,
     /// Traffic-pattern legs (entry, downwind, base, final).
     pub pattern_legs: Vec<LabeledLeg>,
     /// Index into `pattern_legs` of the leg being flown, if any.

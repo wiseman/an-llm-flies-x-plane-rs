@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flight review</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1118;--panel:#101a25;--edge:#273646;--muted:#94a8ba;--ice:#76e2d1;--amber:#ffbc68;--blue:#88befd}
+*{box-sizing:border-box}
+body{background:var(--bg);color:#edf4fc;margin:0;font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:1620px;margin:auto;padding:20px 3vw}
+header,.row,.controls,.legend,.top{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header{justify-content:space-between;margin-bottom:18px}
+h1{font-size:24px;letter-spacing:-.6px;margin:3px 0}
+small,.dim{color:var(--muted)}
+.label,button,select,output,.clock,b,.stat{font:12px ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.label{font-size:11px;letter-spacing:1.4px;text-transform:uppercase;color:var(--muted)}
+.brand,.teal{color:var(--ice)}
+button,select{background:#172637;border:1px solid #34495f;border-radius:6px;color:inherit;cursor:pointer;padding:8px 11px}
+button:hover,select:hover{border-color:var(--ice)}
+button.on,#play{background:var(--ice);border-color:var(--ice);color:#07171b;font-weight:650}
+.panel{background:var(--panel);border:1px solid var(--edge);border-radius:10px;overflow:hidden;min-width:0}
+.grid{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(340px,1fr);gap:14px}
+.top{padding:12px 15px;border-bottom:1px solid var(--edge);justify-content:space-between}
+.stats{display:grid;grid-template-columns:repeat(6,1fr);padding:13px 0;border-top:1px solid var(--edge)}
+.stat{text-align:center;font-size:20px;line-height:1.55;border-right:1px solid var(--edge)}
+.stat:last-child{border:0}
+.stat .label{display:block;letter-spacing:.7px}
+canvas{width:100%;display:block}
+#map{height:clamp(300px,40vh,600px);background:#0d1721}
+#strip{height:126px;cursor:crosshair;touch-action:none}
+#events{overflow-y:auto;height:clamp(300px,40vh,600px);scrollbar-color:#32465a transparent}
+.evt{display:grid;grid-template-columns:55px 1fr;text-align:left;width:100%;gap:8px;border:none;border-bottom:1px solid var(--edge);border-radius:0;background:transparent;padding:12px 15px;font-size:13px;line-height:1.45}
+.evt:hover,.evt.active{background:#1c3042}
+.evt.active{box-shadow:inset 3px 0 var(--amber)}
+.evt.future{opacity:.56}
+.evt .body{font:13px/1.45 -apple-system,BlinkMacSystemFont,sans-serif;overflow-wrap:anywhere;white-space:pre-wrap}
+.evt .body span{display:block;max-height:57px;overflow:hidden}
+.evt.open .body span{max-height:none}
+.evt b{display:block;margin-bottom:4px;color:var(--blue)}
+.evt.Radio b,.evt.Plan b{color:var(--ice)}
+.evt.ToolError b,.evt.Error b,.evt.Safety b,.evt.Touchdown b,.amber{color:var(--amber)}
+.clock{color:var(--muted);padding-top:1px}
+#active{padding:13px 16px;border-top:1px solid var(--edge);height:77px;overflow:auto;overflow-wrap:anywhere}
+#active summary{cursor:pointer}
+#active:has(details[open]){height:auto;max-height:300px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
+.transport{margin-top:14px;padding:12px 16px}
+.controls{gap:9px}
+#seek{flex:1;min-width:100px;accent-color:var(--amber)}
+output{font-size:14px}
+.legend{font-size:12px;margin-top:12px}
+#turn{margin-left:auto}
+#summary{margin-top:13px;display:flex;gap:20px;flex-wrap:wrap;color:var(--muted);font-size:13px}
+#summary summary{cursor:pointer}
+#status{padding:6px 10px;border-radius:4px;background:#1a2938}
+@media(max-width:860px){.grid{grid-template-columns:1fr}#events{height:260px}.transport{margin:10px 0}.grid{display:contents}main{display:flex;flex-direction:column}.log{order:3}.stat{font-size:16px}.stat .label{font-size:9px}.stats{grid-template-columns:repeat(3,1fr);gap:6px}.controls{gap:6px}#seek{flex-basis:100%}#summary{margin-bottom:12px}}
+</style>
+<main>
+<header><div><div class="label brand">SIM PILOT &nbsp; / &nbsp; FLIGHT REVIEW</div><h1 id="title"></h1><div id="sub" class="dim"></div></div><div id="status"></div></header>
+<div class="grid">
+<section class="panel">
+<div class="top"><div class="row"><span class="label">Ground track</span><b id="rwy"></b></div><div class="row"><b class="teal" id="phase"></b><button id="zoom">Follow</button></div></div>
+<canvas id="map" aria-label="North-up flight track and active runway"></canvas>
+<div class="stats" id="stats"></div>
+</section>
+<section class="panel log">
+<div class="top"><span class="label">Event log</span><select id="filter" aria-label="Event filter"><option>Highlights</option><option>All events</option><option>Radio</option><option>Tools</option><option>Plan</option><option>Alerts</option></select></div>
+<div id="events"></div>
+<div id="active"><div class="label">Active guidance</div><details id="detail"><summary id="profile"></summary><pre id="plan"></pre></details></div>
+</section>
+</div>
+<section class="panel transport">
+<div class="controls"><button id="play">▶ Play</button><button id="prev" aria-label="Previous event">|◀</button><button id="next" aria-label="Next event">▶|</button><output id="time"></output><input type="range" id="seek" min="0" step=".01" value="0" aria-label="Flight time"><output class="dim" id="duration"></output><select id="rate" aria-label="Playback speed"><option>0.5×</option><option>1×</option><option>2×</option><option selected>5×</option><option>10×</option><option>30×</option></select></div>
+<div class="legend"><b class="teal" id="alt"></b><b style="color:var(--blue)" id="ias"></b><b class="amber">▰ Pilot busy</b><span class="dim" id="turn"></span></div>
+<canvas id="strip" aria-label="Altitude and airspeed with pilot processing intervals"></canvas>
+</section>
+<div id="summary"></div>
+</main>
+<script type="application/json" id="data">/*FLIGHT_DATA*/</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), put=(id,s)=>$(id).textContent=s;
+const [m,d]=JSON.parse($('data').textContent);
+const f=d.frames,E=d.events,end=f.at(-1)?.t||0,fmt=t=>String(Math.floor(Math.round(t*10)/600)).padStart(2,'0')+':'+((Math.round(t*10)%600)/10).toFixed(1).padStart(4,'0');
+const latency=typeof m.latency==='string'?m.latency:m.latency.fixed+'s fixed';
+put('title',(m.scenario?.id||m.session_stem)+(m.engine_out?' · Engine out':m.engine_out_at_s!=null?' · Engine out at '+m.engine_out_at_s+'s':''));
+document.title=$('title').textContent+' · Flight review';
+put('sub',[m.airport,m.llm_model,latency==='X-Plane'?latency:'Offline · '+latency+' latency',m.session_stem].filter(Boolean).join('   /   '));
+const checkText=m.checks_total?m.checks_passed+' / '+m.checks_total+' checks passed':'';
+put('status',[m.outcome?.source||'X-Plane',checkText,d.dropped_frames?d.dropped_frames+' missing samples':''].filter(Boolean).join(' · '));
+$('status').className=m.checks_passed<m.checks_total||m.outcome?.success===false?'amber':'teal';
+if(m.outcome) $('summary').textContent=m.outcome.summary;
+for(const c of m.checks||[]){
+ const box=document.createElement('details'),s=document.createElement('summary');
+ s.className=c.pass?'teal':'amber';s.textContent=(c.pass?'✓ ':'× ')+c.check;box.append(s,c.detail);$('summary').append(box);
+}
+if(!f.length){put('status','No telemetry recorded');document.querySelector('.transport').hidden=true}
+else {
+let time=0,playing=false,animation,last=0,follow=false,rows=[],active=-1,focusEvent=null;
+$('seek').max=end;put('duration',fmt(end));
+const colors=['#76e2d1','#88befd','#ffbc68'];
+function canvas(id){
+ const el=$(id),w=el.clientWidth,h=el.clientHeight,q=devicePixelRatio||1;
+ el.width=w*q;el.height=h*q;
+ const c=el.getContext('2d');c.scale(q,q);c.font='11px Menlo,monospace';return [c,w,h];
+}
+function stroke(c,pts,color,width=1){
+ c.beginPath();for(const p of pts)c.lineTo(...p);c.strokeStyle=color;c.lineWidth=width;c.stroke();
+}
+const bounds=f.reduce((b,a)=>[Math.min(b[0],a.x),Math.max(b[1],a.x),Math.min(b[2],a.y),Math.max(b[3],a.y),Math.max(b[4],a.agl),Math.max(b[5],a.ias)],[Infinity,-Infinity,Infinity,-Infinity,1,1]);
+// Keep drawing cost bounded for long live flights. Seeking uses the full trace.
+const stride=Math.ceil(f.length/3000),track=f.filter((p,i)=>i%stride===0||i===f.length-1);
+function map(a){
+ const [c,w,h]=canvas('map'),r=d.runways[a.runway],ang=r.course*Math.PI/180;
+ const tx=r.x+Math.sin(ang)*r.length,ty=r.y+Math.cos(ang)*r.length;
+ const x0=Math.min(bounds[0],r.x,tx),x1=Math.max(bounds[1],r.x,tx),y0=Math.min(bounds[2],r.y,ty),y1=Math.max(bounds[3],r.y,ty);
+ const scale=follow?Math.min(w,h)/3000:Math.min(Math.max(w-100,1)/Math.max(500,x1-x0),Math.max(h-85,1)/Math.max(500,y1-y0));
+ if(!Number.isFinite(scale)||scale<=0)return;
+ const x=v=>w/2+(v-(follow?a.x:(x0+x1)/2))*scale,y=v=>h/2-(v-(follow?a.y:(y0+y1)/2))*scale;
+ let grid=1;while(grid*scale<60)grid*=2;
+ for(let v=x(0)%(grid*scale);v<w;v+=grid*scale)stroke(c,[[v,0],[v,h]],'#192a39');
+ for(let v=y(0)%(grid*scale);v<h;v+=grid*scale)stroke(c,[[0,v],[w,v]],'#192a39');
+ c.save();c.translate(x(r.x),y(r.y));c.rotate(ang);
+ const rw=Math.max(5,r.width*scale);
+ c.fillStyle='#485a6d';c.fillRect(-rw/2,-r.length*scale,rw,r.length*scale);
+ c.setLineDash([6,4]);stroke(c,[[0,0],[0,-r.length*scale]],'#cfdeeb');c.setLineDash([]);
+ stroke(c,[[-rw/2-4,-r.threshold*scale],[rw/2+4,-r.threshold*scale]],'#f7fafc',2);c.restore();
+ c.fillStyle='#d4deee';c.fillText(r.id||'',x(r.x)+10,y(r.y)+13);
+ const path=p=>[x(p.x),y(p.y)];
+ stroke(c,track.map(path),'#435d72',1.5);
+ stroke(c,[...track.filter(p=>p.t<a.t).map(path),path(a)],colors[0],2.5);
+ c.save();c.translate(...path(a));c.rotate(a.hdg*Math.PI/180);
+ c.fillStyle=colors[2];c.strokeStyle='#0a141e';c.lineWidth=1.2;
+ const plane=new Path2D('M0 -15 Q2 -14 2 -4 L14 2 L14 5 L2 2 L1.5 10 L5 12 L5 14 L0 13 L-5 14 L-5 12 L-1.5 10 L-2 2 L-14 5 L-14 2 L-2 -4 Q-2 -14 0 -15Z');c.fill(plane);c.stroke(plane);c.restore();
+ c.fillStyle='#9bb1c5';c.fillText('↑ N',16,23);
+ const unit=[50,100,200,500,1000,2000,5000,10000,20000].filter(n=>n*scale<w*.22).at(-1)||10;
+ c.fillText(unit+' ft',16,h-22);stroke(c,[[16,h-12],[16+unit*scale,h-12]],'#9bb1c5',2);
+ c.textAlign='right';c.fillText('PITCH '+a.pitch.toFixed(1)+'°    BANK '+a.roll.toFixed(1)+'°',w-14,22);
+ c.fillText('FLAPS '+a.flap+'°    THR '+Math.round(100*a.power)+'%',w-14,h-14);
+ put('rwy',[r.airport,r.id].filter(Boolean).join(' / '));
+}
+function strip(a){
+ const [c,w,h]=canvas('strip'),x=t=>t/(end||1)*w;
+ const step=[1,2,5,10,15,30,60,120,300,600].find(n=>x(n)>70)||1200;
+ for(let t=0;t<end;t+=step){stroke(c,[[x(t),8],[x(t),h-20]],'#253747');c.fillStyle='#90a2b7';c.fillText(fmt(t).slice(0,5),x(t)+3,h-4)}
+ for(const z of d.turns){c.fillStyle='#ffbc681c';c.fillRect(x(z.start),6,Math.max(2,x(z.end-z.start)),h-25);c.fillStyle=colors[2];c.fillRect(x(z.start),h-24,Math.max(2,x(z.end-z.start)),4)}
+ for(const [key,top,col] of [['agl',bounds[4],colors[0]],['ias',bounds[5],colors[1]]])
+   stroke(c,track.map(p=>[x(p.t),h-31-(h-43)*p[key]/top]),col,1.7);
+ stroke(c,[[x(time),4],[x(time),h-16]],colors[2],2);
+ put('alt','AGL  '+Math.round(a.agl)+' / '+Math.round(bounds[4])+' ft');
+ put('ias','IAS  '+Math.round(a.ias)+' / '+Math.round(bounds[5])+' kt');
+ const j=d.turns.findLastIndex(z=>z.start<=time),z=d.turns[j];
+ put('turn',z?'Turn '+(j+1)+' · '+z.wall.toFixed(2)+'s wall / '+(z.end-z.start).toFixed(1)+'s sim':d.turns.length+' pilot turns');
+}
+function filter(){
+ const mode=$('filter').value;
+ const show={Highlights:['Radio','Plan','Operator','Touchdown','Error','Safety','Llm','ToolCall','ToolError'],Radio:['Radio'],Tools:['ToolRequest','ToolCall','ToolError'],Plan:['Plan'],Alerts:['ToolError','Error','Safety','Touchdown']}[mode];
+ rows=[];active=-2;$('events').replaceChildren();
+ for(const e of E){
+  if(show&&!show.includes(e.kind))continue;
+  const b=document.createElement('button');b.className='evt '+e.kind;
+  b.innerHTML='<span class="clock"></span><div class="body"><b></b><span></span></div>';
+  b.firstChild.textContent=fmt(e.t);b.querySelector('b').textContent=e.kind==='ToolCall'?'Tool':e.kind;
+  b.querySelector('.body span').textContent=e.text;
+  b.onclick=()=>{stop();b.classList.toggle('open');seek(e.t,e)};
+  $('events').append(b);rows.push({e,b});
+ }
+ if(!rows.length)$('events').textContent='No matching events';
+}
+function seek(t,pin=null){
+ time=Math.min(end,Math.max(0,t));focusEvent=pin;$('seek').value=time;put('time',fmt(time));
+ let lo=0,hi=f.length;
+ while(lo+1<hi){const mid=(lo+hi)>>1;if(f[mid].t<=time+1e-8)lo=mid;else hi=mid}
+ const a=f[lo];map(a);strip(a);
+ put('phase',a.phase.replaceAll('_',' ').toUpperCase());
+ const p=d.plans[a.plan];put('profile',p.released?'Control released':p.profiles.join(' · ')||'Idle');
+ const details=[p.intervention,p.alert,p.pending?.length?'Pending '+p.pending.join(', '):null,
+   a.revision!=null?'Revision '+a.revision:null,p.status?JSON.stringify(p.status,null,2):null].filter(Boolean);
+ put('plan',details.join('\n')||'No active flight plan');
+ $('stats').replaceChildren();
+ for(const [label,v] of [['AGL ft',a.agl],['MSL ft',a.alt],['IAS kt',a.ias],['GS kt',a.gs],['VS fpm',a.vs],['HDG °',a.hdg]]){
+  const s=document.createElement('div'),l=document.createElement('span');s.className='stat';l.className='label';l.textContent=label;s.append(l,String(Math.round(v)));$('stats').append(s)
+ }
+ const idx=rows.findLastIndex(({e})=>pin?e===pin:e.t<=time);
+ if(active!==idx||pin){
+  active=idx;
+  rows.forEach(({e,b},k)=>{b.classList.toggle('active',k===idx);b.classList.toggle('future',e.t>time)});
+  const b=rows[idx]?.b;if(!pin)$('events').scrollTop=b?b.offsetTop-rows[0].b.offsetTop-80:0;
+ }
+}
+function stop(){cancelAnimationFrame(animation);playing=false;put('play','▶ Play')}
+function step(now){
+ if(!playing)return;
+ seek(time+Math.max(0,now-last)/1000*parseFloat($('rate').value));last=now;
+ if(time>=end)stop();else animation=requestAnimationFrame(step);
+}
+$('play').onclick=()=>{if(playing)return stop();if(time>=end)seek(0);playing=true;last=performance.now();put('play','Ⅱ Pause');animation=requestAnimationFrame(step)};
+$('seek').oninput=e=>seek(+e.target.value);
+$('filter').onchange=()=>{filter();seek(time)};
+$('zoom').onclick=()=>{follow=!follow;$('zoom').classList.toggle('on',follow);seek(time,focusEvent)};
+function jump(delta){
+ stop();const k=delta<0&&!focusEvent?rows.findLastIndex(({e})=>e.t<time):active+delta;
+ const row=rows[k];seek(row?.e.t??(delta<0?0:end),row?.e);if(row)$('events').scrollTop=row.b.offsetTop-rows[0].b.offsetTop-60;
+}
+$('prev').onclick=()=>jump(-1);$('next').onclick=()=>jump(1);
+$('strip').onpointerdown=e=>{$('strip').setPointerCapture(e.pointerId);seek(e.offsetX/$('strip').clientWidth*end)};
+$('strip').onpointermove=e=>{if(e.buttons)seek(e.offsetX/$('strip').clientWidth*end)};
+window.onresize=()=>seek(time,focusEvent);
+filter();seek(location.hash==='#touchdown'?(E.find(e=>e.kind==='Touchdown')?.t??0):0);
+}
+</script>
+</html>

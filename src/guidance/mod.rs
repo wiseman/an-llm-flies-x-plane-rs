@@ -1,3 +1,4 @@
+pub mod dead_stick;
 pub mod flare_profile;
 pub mod geo;
 pub mod lateral;

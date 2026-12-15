@@ -22,7 +22,6 @@ fn make_state(position_ft: Vec2, track_deg: f64, gs_kt: f64) -> AircraftState {
         q_rad_s: 0.0,
         r_rad_s: 0.0,
         ias_kt: gs_kt,
-        tas_kt: gs_kt,
         gs_kt,
         vs_fpm: 0.0,
         ground_velocity_ft_s: heading_to_vector(track_deg, gs_kt * KT_TO_FPS),

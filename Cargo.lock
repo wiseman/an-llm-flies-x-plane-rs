@@ -85,6 +85,7 @@ dependencies = [
  "csv",
  "ctrlc",
  "duckdb",
+ "getrandom 0.3.4",
  "once_cell",
  "parking_lot",
  "ratatui",

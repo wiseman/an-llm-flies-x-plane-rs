@@ -8,6 +8,7 @@
 
 use crate::config::ConfigBundle;
 use crate::core::safety_monitor::SafetyStatus;
+use crate::guidance::flare_profile::Roundout;
 use crate::guidance::pattern_manager::PatternGeometry;
 use crate::guidance::route_manager::RouteManager;
 use crate::types::{clamp, wrap_degrees_180, AircraftState, FlightPhase};
@@ -70,11 +71,19 @@ pub struct ModeManagerUpdate<'a> {
 #[derive(Debug, Clone)]
 pub struct ModeManager {
     pub config: ConfigBundle,
+    pub roundout: Roundout,
 }
 
 impl ModeManager {
     pub fn new(config: ConfigBundle) -> Self {
-        Self { config }
+        Self {
+            config,
+            roundout: Roundout::Powered,
+        }
+    }
+
+    pub fn roundout_height_ft(&self, state: &AircraftState) -> f64 {
+        self.roundout.height_ft(&self.config.flare, state)
     }
 
     pub fn update(&self, u: &ModeManagerUpdate) -> FlightPhase {
@@ -234,7 +243,7 @@ impl ModeManager {
                 }
                 match phase {
                     FlightPhase::Final => {
-                        if state.landing_agl_ft() <= self.config.flare.roundout_height_ft {
+                        if state.landing_agl_ft() <= self.roundout_height_ft(state) {
                             return FlightPhase::Roundout;
                         }
                         phase

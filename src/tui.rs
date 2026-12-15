@@ -244,7 +244,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Terminal;
 
-use crate::bus::{LogEntry, LogKind, SimBus};
+use crate::bus::{heartbeat_reason, LogEntry, LogKind, SimBus};
 use crate::demo::director::{DemoCommand, DemoEvent};
 use crate::demo::script::TuiView;
 use crate::core::mission_manager::{
@@ -501,8 +501,7 @@ pub fn run_tui(
                     }
                 }
                 // F-keys: canned operator-message directability buttons.
-                // The supervisor never bypasses the LLM (it's still PIC) —
-                // these are *requests* visible to both human and LLM.
+                // These are requests. F12 below revokes authority directly.
                 if let Some(text) = canned_directive_for(&k.code) {
                     let _ = input_queue.send(IncomingMessage::operator(text.to_string()));
                     if let Some(pump) = &heartbeat_pump {
@@ -512,6 +511,13 @@ pub fn run_tui(
                     continue;
                 }
                 match k.code {
+                    KeyCode::F(12) => {
+                        pilot.lock().take_over("F12 operator takeover");
+                        bus.push_log_kind(
+                            LogKind::System,
+                            "F12 takeover: control writes disabled for this session",
+                        );
+                    }
                     KeyCode::PageUp => {
                         let current = log_scroll.unwrap_or(last_log_pin);
                         log_scroll = Some(current.saturating_sub(last_log_page));
@@ -554,7 +560,20 @@ pub fn run_tui(
                         let raw = input_buffer.trim().to_string();
                         if !raw.is_empty() {
                             history_record(&mut history, &raw, INPUT_HISTORY_MAX);
-                            if let Some(rest) = raw.strip_prefix("/view") {
+                            if let Some(token) = raw.strip_prefix("/grant ") {
+                                let result = {
+                                    let mut p = pilot.lock();
+                                    let now =
+                                        p.latest_snapshot.as_ref().map_or(0., |s| s.state.t_sim);
+                                    p.supervisor.authorize(token.trim(), "operator", now)
+                                };
+                                match result {
+                                    Ok(()) => {
+                                        let _=input_queue.send(IncomingMessage::operator(format!("Confirmed permission {token} for this revision only. Check status before acting.")));
+                                    }
+                                    Err(e) => bus.push_log_kind(LogKind::Error, e.to_string()),
+                                }
+                            } else if let Some(rest) = raw.strip_prefix("/view") {
                                 match parse_view_command(rest) {
                                     Ok(cmd) => {
                                         apply_view_command(cmd, &mut spatial_on, &mut spatial_mode);
@@ -1647,17 +1666,6 @@ fn tint_line_bg(mut line: Line<'static>, bg: Color, inner_width: u16) -> Line<'s
     line
 }
 
-/// Trim the trailing `| status={...}` blob from a heartbeat line for
-/// pane display. The full text (with JSON) is still written verbatim
-/// to the on-disk .log via `FileLog`, so the LLM's heartbeat replay
-/// keeps the payload intact.
-fn strip_heartbeat_status(text: &str) -> &str {
-    match text.find(" | status=") {
-        Some(i) => text[..i].trim_end(),
-        None => text,
-    }
-}
-
 fn render_log_entry(entry: &LogEntry) -> Vec<Line<'static>> {
     // Defensive: a System entry whose body embeds "error" gets upgraded
     // to the Error style — catches any lingering raw `push_log("error:
@@ -1675,7 +1683,7 @@ fn render_log_entry(entry: &LogEntry) -> Vec<Line<'static>> {
     // bearing part for a human reader; the JSON blob is for the LLM
     // and lives on disk in the .log already. Strip it for the pane.
     let display_text: &str = if entry.kind == LogKind::Heartbeat {
-        strip_heartbeat_status(&entry.text)
+        heartbeat_reason(&entry.text)
     } else {
         &entry.text
     };

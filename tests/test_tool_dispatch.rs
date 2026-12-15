@@ -72,6 +72,12 @@ fn make_ctx(bridge: Option<Arc<dyn ToolBridge>>, cache_dir: Option<PathBuf>) -> 
     ctx
 }
 
+fn ground_ctx(bridge: Option<Arc<dyn ToolBridge>>, cache_dir: Option<PathBuf>) -> ToolContext {
+    let ctx = make_ctx(bridge, cache_dir);
+    stage_stopped_snapshot(&ctx, Vec2::ZERO, 0.);
+    ctx
+}
+
 /// Test helper: invoke `dispatch_tool` with a named tool and JSON args.
 /// Returns the raw output string so the existing substring-based
 /// assertions keep working; tests that want the structural ok flag can
@@ -217,6 +223,23 @@ fn takeoff_refuses_when_parking_brake_set() {
 }
 
 #[test]
+fn preview_and_commit_check_requested_and_observed_brakes() {
+    for (observed, requested) in [(0., 1.), (1., 0.)] {
+        let dir = TempDir::new().unwrap();
+        let ctx = ksea_ctx(&dir, observed);
+        stage_stopped_snapshot(&ctx, Vec2::ZERO, 180.);
+        ctx.pilot.lock().parking_brake.note_written(requested);
+        for preview in [true, false] {
+            let args =
+                json!({"code":"takeoff(apt.runway('16L'))", "airport":"KSEA", "preview":preview});
+            let reply = dispatch("fly", args, &ctx);
+            assert!(reply.starts_with("error: parking brake"), "{reply}");
+            assert!(!ctx.pilot.lock().has_profile("plan"));
+        }
+    }
+}
+
+#[test]
 fn takeoff_refuses_when_not_on_runway() {
     let dir = TempDir::new().unwrap();
     let ctx = ksea_ctx(&dir, 0.0);
@@ -328,9 +351,9 @@ fn broadcast_appends_to_recent_and_logs() {
 #[test]
 fn set_parking_brake_engage_writes_1() {
     let bridge = FakeBridge::new(&[], 47.4638, -122.308);
-    let ctx = make_ctx(Some(bridge.clone() as Arc<dyn ToolBridge>), None);
+    let ctx = ground_ctx(Some(bridge.clone() as Arc<dyn ToolBridge>), None);
     let r = dispatch("set_parking_brake", json!({"engaged": true}), &ctx);
-    assert!(r.contains("engaged"));
+    assert!(r.contains("engagement requested"));
     let writes = bridge.writes();
     assert_eq!(writes[0]["sim/cockpit2/controls/parking_brake_ratio"], 1.0);
 }
@@ -338,9 +361,9 @@ fn set_parking_brake_engage_writes_1() {
 #[test]
 fn set_parking_brake_release_writes_0() {
     let bridge = FakeBridge::new(&[], 47.4638, -122.308);
-    let ctx = make_ctx(Some(bridge.clone() as Arc<dyn ToolBridge>), None);
+    let ctx = ground_ctx(Some(bridge.clone() as Arc<dyn ToolBridge>), None);
     let r = dispatch("set_parking_brake", json!({"engaged": false}), &ctx);
-    assert!(r.contains("released"));
+    assert!(r.contains("release requested"));
     let writes = bridge.writes();
     assert_eq!(writes[0]["sim/cockpit2/controls/parking_brake_ratio"], 0.0);
 }
@@ -364,7 +387,6 @@ fn seed_snapshot(ctx: &ToolContext, flap_index: i32, on_ground: bool) {
         q_rad_s: 0.0,
         r_rad_s: 0.0,
         ias_kt: 0.0,
-        tas_kt: 0.0,
         gs_kt: 0.0,
         vs_fpm: 0.0,
         ground_velocity_ft_s: Vec2::ZERO,
@@ -807,7 +829,7 @@ fn engage_taxi_swaps_in_taxi_profile_and_reports_summary() {
         37.000100,
         -121.997500,
     );
-    let ctx = make_ctx(
+    let ctx = ground_ctx(
         Some(bridge.clone() as Arc<dyn ToolBridge>),
         Some(dir.path().to_path_buf()),
     );
@@ -841,7 +863,7 @@ fn engage_taxi_releases_parking_brake_when_set() {
         37.000100,
         -121.997500,
     );
-    let ctx = make_ctx(
+    let ctx = ground_ctx(
         Some(bridge.clone() as Arc<dyn ToolBridge>),
         Some(dir.path().to_path_buf()),
     );
@@ -877,7 +899,7 @@ fn engage_taxi_leaves_parking_brake_alone_when_released() {
         37.000100,
         -121.997500,
     );
-    let ctx = make_ctx(
+    let ctx = ground_ctx(
         Some(bridge.clone() as Arc<dyn ToolBridge>),
         Some(dir.path().to_path_buf()),
     );
@@ -912,7 +934,7 @@ fn engage_taxi_prepends_pullout_leg_when_far_from_nearest_node() {
     let start_lat = 37.000500 - 0.0010;
     let start_lon = -122.002000 - 0.0010;
     let bridge = FakeBridge::new(&[], 37.000100, -121.997500);
-    let ctx = make_ctx(
+    let ctx = ground_ctx(
         Some(bridge.clone() as Arc<dyn ToolBridge>),
         Some(dir.path().to_path_buf()),
     );
@@ -970,7 +992,7 @@ fn engage_taxi_allows_big_pullout_turn_off_runway() {
         37.000100,
         -121.997500,
     );
-    let ctx = make_ctx(
+    let ctx = ground_ctx(
         Some(bridge.clone() as Arc<dyn ToolBridge>),
         Some(dir.path().to_path_buf()),
     );
@@ -1030,7 +1052,7 @@ fn engage_taxi_on_runway_rolls_ahead_instead_of_backtaxiing() {
         37.000100,
         -121.997500,
     );
-    let ctx = make_ctx(
+    let ctx = ground_ctx(
         Some(bridge.clone() as Arc<dyn ToolBridge>),
         Some(dir.path().to_path_buf()),
     );
@@ -1068,7 +1090,7 @@ fn engage_line_up_builds_two_leg_route_to_runway_threshold() {
         37.000100,
         -121.997500,
     );
-    let ctx = make_ctx(
+    let ctx = ground_ctx(
         Some(bridge.clone() as Arc<dyn ToolBridge>),
         Some(dir.path().to_path_buf()),
     );
@@ -1096,7 +1118,7 @@ fn engage_line_up_unknown_runway_errors() {
     let dir = TempDir::new().unwrap();
     build_taxi_fixture_parquet(dir.path());
     let bridge = FakeBridge::new(&[], 37.000100, -121.997500);
-    let ctx = make_ctx(
+    let ctx = ground_ctx(
         Some(bridge.clone() as Arc<dyn ToolBridge>),
         Some(dir.path().to_path_buf()),
     );
@@ -1117,7 +1139,7 @@ fn engage_line_up_unknown_runway_errors() {
 fn engage_taxi_without_bridge_errors() {
     let dir = TempDir::new().unwrap();
     build_taxi_fixture_parquet(dir.path());
-    let ctx = make_ctx(None, Some(dir.path().to_path_buf()));
+    let ctx = ground_ctx(None, Some(dir.path().to_path_buf()));
     let r = dispatch(
             "engage_taxi",
             json!({
@@ -1359,6 +1381,7 @@ fn engage_park_installs_taxi_profile_after_runway_exit() {
     let dir = TempDir::new().unwrap();
     build_park_fixture_parquet(dir.path());
     let (ctx, _bridge) = make_ctx_with_parquet(dir.path());
+    stage_stopped_snapshot(&ctx, Vec2::ZERO, 0.);
     let r = dispatch(
             "engage_park",
             json!({
@@ -1437,6 +1460,7 @@ fn engage_park_rejects_while_landing_rollout_is_rolling() {
     let dir = TempDir::new().unwrap();
     build_park_fixture_parquet(dir.path());
     let (ctx, _bridge) = make_ctx_with_parquet(dir.path());
+    stage_stopped_snapshot(&ctx, Vec2::ZERO, 0.);
     ctx.pilot.lock().engage_profile(Box::new(landing_rollout_on_runway(25.0))).unwrap();
 
     let r = dispatch(
@@ -1468,6 +1492,7 @@ fn engage_park_takes_over_when_stopped_on_runway_without_exit() {
     let dir = TempDir::new().unwrap();
     build_park_fixture_parquet(dir.path());
     let (ctx, _bridge) = make_ctx_with_parquet(dir.path());
+    stage_stopped_snapshot(&ctx, Vec2::ZERO, 0.);
     ctx.pilot.lock().engage_profile(Box::new(landing_rollout_stopped_on_runway())).unwrap();
 
     let r = dispatch(
@@ -1589,6 +1614,10 @@ fn plan_arrival_auto_selects_exit_and_stores_taxi_plan() {
     assert_eq!(parking.as_deref(), Some("GA Tie-Down 1"));
 
     // Clearing the exit drops the taxi plan with it.
+    ctx.pilot.lock().supervisor.revise();
+    let stale = dispatch("choose_runway_exit", json!({"taxiway_name": null}), &ctx);
+    assert!(stale.starts_with("error:") && stale.contains("get_status"), "{stale}");
+    dispatch("get_status", json!({}), &ctx);
     let cleared = dispatch("choose_runway_exit", json!({"taxiway_name": null}), &ctx);
     assert!(cleared.contains("dropped"), "{cleared}");
     let has_arrival = ctx
@@ -1992,15 +2021,14 @@ fn engage_dead_stick_landing_refuses_unreachable_runway() {
 
 #[test]
 fn engage_dead_stick_landing_engages_profile_when_reachable() {
-    // Aircraft 1 NM east of KSEA at 5000 ft AGL, well within glide reach
-    // for the runway at the georef anchor point.
+    // One mile on final, 850 ft above the candidate runway.
     let dir = TempDir::new().unwrap();
     build_fake_parquet(dir.path(), &[]);
     let (ctx, _bridge) = make_ctx_with_parquet(dir.path());
     // Position the aircraft 1 NM north of the runway threshold (in the
     // east-bridge frame: position_ft is the local Cartesian relative to
     // the bridge anchor, with y north). 1 NM = 6076 ft.
-    stage_airborne_snapshot(&ctx, Vec2::new(0.0, 6076.0), 5500.0, 5000.0, 180.0, 70.0);
+    stage_airborne_snapshot(&ctx, Vec2::new(0.0, 6076.0), 1282.0, 850.0, 180.0, 70.0);
     let r = dispatch(
         "engage_dead_stick_landing",
         json!({"airport_ident": "KSEA", "runway_ident": "16L", "side": "left"}),
@@ -2023,7 +2051,7 @@ fn engage_dead_stick_landing_displaces_existing_pattern_fly() {
     let dir = TempDir::new().unwrap();
     build_fake_parquet(dir.path(), &[]);
     let (ctx, _bridge) = make_ctx_with_parquet(dir.path());
-    stage_airborne_snapshot(&ctx, Vec2::new(0.0, 6076.0), 5500.0, 5000.0, 180.0, 70.0);
+    stage_airborne_snapshot(&ctx, Vec2::new(0.0, 6076.0), 1282.0, 850.0, 180.0, 70.0);
     fly_pattern(&ctx, "KSEA", "16L");
     let r = dispatch(
         "engage_dead_stick_landing",
@@ -2093,4 +2121,158 @@ fn failed_park_planning_leaves_the_parking_brake_set() {
         Some(1.0),
         "brake released before a failed plan"
     );
+}
+
+#[test]
+fn read_only_lookup_and_rejected_edits_preserve_active_holds() {
+    let dir = TempDir::new().unwrap();
+    build_fake_parquet(dir.path(), &[]);
+    let (ctx, _) = make_ctx_with_parquet(dir.path());
+    stage_airborne_snapshot(&ctx, Vec2::new(0.0, 6076.0), 1282., 850., 180., 70.);
+    ctx.pilot.lock().engage_airborne_holds(180., 1282., 70.);
+    let before = ctx.pilot.lock().list_profile_names();
+    let revision = ctx.pilot.lock().supervisor.revision;
+    let r = fly(&ctx, "print('info')", "KSEA");
+    assert!(r.contains("info") && !r.contains("engaged"), "{r}");
+    for code in ["speed(1)", "heading(180)\nspeed(500)", "release('base')"] {
+        let r = fly(&ctx, code, "KSEA");
+        assert!(r.starts_with("error:"), "{r}");
+    }
+    assert_eq!(before, ctx.pilot.lock().list_profile_names());
+    assert_eq!(revision, ctx.pilot.lock().supervisor.revision);
+}
+
+#[test]
+fn high_entry_with_direct_range_but_predicted_overshoot_is_refused() {
+    let dir = TempDir::new().unwrap();
+    build_fake_parquet(dir.path(), &[]);
+    let (ctx, _) = make_ctx_with_parquet(dir.path());
+    stage_airborne_snapshot(&ctx, Vec2::new(0.0, 6076.0), 5500.0, 5000.0, 180.0, 70.0);
+    let r = dispatch(
+        "engage_dead_stick_landing",
+        json!({"airport_ident":"KSEA","runway_ident":"16L","side":"left"}),
+        &ctx,
+    );
+    assert!(r.contains("forecast outside limits"), "{r}");
+    assert!(!ctx.pilot.lock().has_profile("dead_stick_landing"));
+}
+
+#[test]
+fn confirmed_departure_is_scoped_to_the_runway_and_consumed() {
+    let dir = TempDir::new().unwrap();
+    let ctx = ksea_ctx(&dir, 0.);
+    stage_stopped_snapshot(&ctx, Vec2::new(0., -2000.), 180.);
+    let code = "takeoff(apt.runway('16L'))";
+    ctx.pilot.lock().supervisor.confirm_departures = true;
+    let preview = dispatch("fly", json!({"airport":"KSEA", "code":code, "preview":true}), &ctx);
+    assert!(preview.starts_with("preview only"), "{preview}");
+    assert!(fly(&ctx, code, "KSEA").contains("takeoff:KSEA:16L"));
+    ctx.pilot
+        .lock()
+        .supervisor
+        .authorize("takeoff:KSEA:16R", "operator", 0.)
+        .unwrap();
+    assert!(fly(&ctx, code, "KSEA").starts_with("error:"));
+    ctx.pilot
+        .lock()
+        .supervisor
+        .authorize("takeoff:KSEA:16L", "operator", 0.)
+        .unwrap();
+    let result = fly(&ctx, code, "KSEA");
+    assert!(result.contains("plan engaged"), "{result}");
+    assert!(ctx
+        .pilot
+        .lock()
+        .supervisor
+        .check_grant("takeoff:KSEA:16L", 0.)
+        .is_err());
+}
+
+#[test]
+fn model_must_refresh_after_an_intervening_authority_change() {
+    let dir = TempDir::new().unwrap();
+    let ctx = ksea_ctx(&dir, 0.);
+    stage_airborne_snapshot(&ctx, Vec2::new(0., 6076.), 1282., 850., 180., 70.);
+    ctx.observe_revision();
+    ctx.pilot.lock().engage_airborne_holds(180., 1282., 70.);
+    let result = fly(&ctx, "heading(240)", "KSEA");
+    assert!(result.contains("get_status"), "{result}");
+    let status = dispatch("get_status", json!({}), &ctx);
+    assert!(status.contains("supervision") && status.contains("heading_hold"));
+    assert!(fly(&ctx, "heading(240)", "KSEA").contains("plan engaged"));
+}
+
+#[test]
+fn observe_allows_glide_forecast_and_rejects_malformed_preview() {
+    let dir = TempDir::new().unwrap();
+    build_fake_parquet(dir.path(), &[]);
+    let (ctx, bridge) = make_ctx_with_parquet(dir.path());
+    stage_airborne_snapshot(&ctx, Vec2::new(0., 6076.), 1282., 850., 180., 70.);
+    let mut args = json!({"airport_ident":"KSEA","runway_ident":"16L","side":"left","preview":"true"});
+    let rejected = dispatch("engage_dead_stick_landing", args.clone(), &ctx);
+    assert!(rejected.starts_with("error:"), "{rejected}");
+    ctx.pilot.lock().supervisor.capabilities = xplane_pilot::core::supervisor::Capabilities::OBSERVE;
+    args["preview"] = json!(true);
+    let result = dispatch("engage_dead_stick_landing", args, &ctx);
+    assert!(result.starts_with("preview only"), "{result}");
+    assert!(ctx.pilot.lock().control_axes().is_empty());
+    assert!(bridge.writes().is_empty());
+}
+
+#[test]
+fn no_ground_authority_without_observation() {
+    let bridge = FakeBridge::new(&[], 47.4638, -122.308);
+    let ctx = make_ctx(Some(bridge.clone()), None);
+    let r = dispatch("set_parking_brake", json!({"engaged":false}), &ctx);
+    assert!(r.starts_with("error:"), "{r}");
+    assert!(bridge.writes().is_empty());
+}
+
+#[test]
+fn taxi_tools_reject_inline_crossing_permissions() {
+    let ctx = make_ctx(None, None);
+    for name in ["engage_taxi", "engage_park"] {
+        let result = dispatch(name, json!({"cross_runways": ["16R"]}), &ctx);
+        assert!(
+            result.starts_with("error:") && result.contains("cross_runway"),
+            "{result}"
+        );
+    }
+    for tool in xplane_pilot::llm::tools::tool_schemas(false) {
+        assert!(tool.parameters["properties"].get("cross_runways").is_none());
+    }
+}
+
+#[test]
+fn one_crossing_grant_cannot_be_reused_on_the_same_route() {
+    use xplane_pilot::core::profiles::{RunwayClearances, TaxiProfile};
+    use xplane_pilot::types::StraightLeg;
+
+    let ctx = ground_ctx(None, None);
+    let zone = "departure:16R,34L";
+    let legs = (0..3)
+        .map(|i| StraightLeg {
+            start_ft: Vec2::new(i as f64 * 100., 0.),
+            end_ft: Vec2::new((i + 1) as f64 * 100., 0.),
+        })
+        .collect();
+    let taxi = TaxiProfile::new(legs, vec!["A".into(); 3]).with_runway_holds(
+        &[zone.into(), "".into(), zone.into()],
+        &[false; 3],
+        &RunwayClearances::default(),
+    );
+    ctx.pilot.lock().engage_profile(Box::new(taxi)).unwrap();
+    let cross = || dispatch("cross_runway", json!({"runway_ident":"16R"}), &ctx);
+    assert!(cross().starts_with("error:"));
+    ctx.pilot
+        .lock()
+        .supervisor
+        .authorize("cross:16R", "operator", 0.)
+        .unwrap();
+    ctx.observe_revision();
+    assert!(cross().starts_with("cleared to cross"));
+    assert!(cross().starts_with("error:"));
+    let mut pilot = ctx.pilot.lock();
+    let taxi = pilot.profile_mut::<TaxiProfile>().unwrap();
+    assert_eq!(taxi.next_hold().unwrap().leg_idx, 2);
 }

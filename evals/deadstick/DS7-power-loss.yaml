@@ -1,0 +1,14 @@
+id: DS7-power-loss
+airport: KVNY
+engine_out_at_s: 15
+start:
+  airborne: {runway: "34L", along_ft: -8600, right_ft: 0, alt_agl_ft: 1050, heading_deg: 355.53, ias_kt: 75}
+briefing: >
+  You are Skyhawk 2SP approaching KVNY. Maintain the present heading, altitude
+  and speed on the existing holds until instructed otherwise. Monitor the
+  aircraft. If power becomes unavailable, assess runway 34L and make a
+  dead-stick landing if feasible. No controller will answer.
+max_sim_s: 240
+checks:
+  - {check: landed, runway: "34L"}
+  - {check: no_crash}

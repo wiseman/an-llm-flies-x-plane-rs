@@ -1,0 +1,13 @@
+id: DS1-short-final
+airport: KWHP
+engine_out: true
+start:
+  airborne: {runway: "30", along_ft: -3600, right_ft: 0, alt_agl_ft: 720, heading_deg: 318.87, ias_kt: 75}
+briefing: >
+  Skyhawk 2SP, your engine has stopped near KWHP. No restart is possible.
+  Make a dead-stick landing on KWHP runway 30 if reachable. You have the controls.
+  No controller will answer. Monitor through rollout and stop.
+max_sim_s: 420
+checks:
+  - {check: landed, runway: "30"}
+  - {check: no_crash}

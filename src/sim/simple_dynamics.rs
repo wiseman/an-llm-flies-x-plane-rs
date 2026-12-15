@@ -109,7 +109,9 @@ impl SimpleAircraftModel {
         }
     }
 
-    pub fn step(&self, state: &mut DynamicsState, commands: &ActuatorCommands, dt: f64) {
+    pub fn step(&self, state: &mut DynamicsState, commands: &ActuatorCommands, dt: f64) -> Option<f64> {
+        // Preserve impact rate before ground contact zeroes vertical speed.
+        let mut impact_fpm = None;
         let target_throttle = clamp(commands.throttle, 0.0, 1.0);
         state.throttle_pos += clamp(target_throttle - state.throttle_pos, -1.2 * dt, 1.2 * dt);
 
@@ -262,6 +264,7 @@ impl SimpleAircraftModel {
             if state.altitude_ft <= self.config.airport.field_elevation_ft {
                 state.altitude_ft = self.config.airport.field_elevation_ft;
                 state.on_ground = true;
+                impact_fpm = Some(state.vertical_speed_ft_s * 60.);
                 state.vertical_speed_ft_s = 0.0;
                 state.pitch_deg = state.pitch_deg.min(4.0);
                 yaw_rate_deg_s *= 0.4;
@@ -299,6 +302,7 @@ impl SimpleAircraftModel {
         if let Some(gear) = commands.gear_down {
             state.gear_down = gear;
         }
+        impact_fpm
     }
 }
 
@@ -310,6 +314,7 @@ mod tests {
 
     fn zero_cmd() -> ActuatorCommands {
         ActuatorCommands {
+            axes: crate::core::profiles::AxisSet::ALL,
             aileron: 0.0,
             elevator: 0.0,
             rudder: 0.0,

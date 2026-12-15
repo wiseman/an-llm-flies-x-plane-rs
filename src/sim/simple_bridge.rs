@@ -7,7 +7,7 @@
 //! `DynamicsState` and keeps written datarefs (radio freqs, parking
 //! brake, flap requests, etc.) in an in-memory map. A few derived
 //! values the LLM expects — fuel mass, engine RPM, has_crashed — are
-//! maintained by the control loop via `refresh_derived_datarefs`.
+//! maintained by the control loop via `after_step`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use crate::sim::datarefs::{
     COM1_FREQUENCY_HZ_833, COM2_FREQUENCY_HZ_833, ELEVATION_M, ENGINE_RPM, FLAP_HANDLE_DEPLOY_RATIO,
     FLAP_HANDLE_REQUEST_RATIO, FUEL_CAPACITY_KG, FUEL_FLOW_KG_SEC, FUEL_KG, GEAR_HANDLE_DOWN,
     HAS_CRASHED, HEADING_DEG, IAS_KT, LATITUDE_DEG, LOCAL_VX_M_S, LOCAL_VZ_M_S, LONGITUDE_DEG,
-    ON_GROUND_0, P_DEG_S, PARKING_BRAKE_RATIO, PITCH_DEG, Q_DEG_S, R_DEG_S, ROLL_DEG, SIM_TIME_S,
+    ON_GROUND_ANY, P_DEG_S, PARKING_BRAKE_RATIO, PITCH_DEG, Q_DEG_S, R_DEG_S, ROLL_DEG, SIM_TIME_S,
     THROTTLE_ALL, VS_FPM, Y_AGL_M,
 };
 use crate::sim::simple_dynamics::DynamicsState;
@@ -45,6 +45,7 @@ pub struct SimpleToolBridge {
     /// implicit in the dynamics state already; `georef` is only used to
     /// convert runway-frame feet back into geodetic degrees.
     pub field_elevation_ft: f64,
+    pub engine_out_at_s: Option<f64>,
     values: PLMutex<HashMap<String, f64>>,
 }
 
@@ -68,6 +69,7 @@ impl SimpleToolBridge {
             dynamics,
             georef,
             field_elevation_ft,
+            engine_out_at_s: None,
             values: PLMutex::new(values),
         }
     }
@@ -78,16 +80,28 @@ impl SimpleToolBridge {
         self.values.lock().clone()
     }
 
+    pub fn power_lost(&self, time: f64) -> bool {
+        self.engine_out_at_s.is_some_and(|t| time >= t)
+    }
+
+    /// Engine RPM and fuel flow (kg/s): from the throttle, or zero once
+    /// power is lost.
+    fn engine(&self, d: &DynamicsState) -> (f64, f64) {
+        if self.power_lost(d.time_s) {
+            (0.0, 0.0)
+        } else {
+            (engine_rpm(d.throttle_pos), fuel_flow_kg_s(d.throttle_pos))
+        }
+    }
+
     /// Called once per sim tick by the control loop: decay fuel,
     /// update engine RPM from throttle, and (if detected) latch the
     /// crash flag. `dt` is the sim timestep in seconds.
-    pub fn refresh_derived_datarefs(&self, dt: f64) {
-        let (throttle_pos, ias_kt, vs_ft_s, alt_ft, on_ground) = {
+    pub fn after_step(&self, dt: f64, impact_fpm: Option<f64>) {
+        let ((rpm, flow_kg_s), alt_ft) = {
             let d = self.dynamics.lock();
-            (d.throttle_pos, d.ias_kt, d.vertical_speed_ft_s, d.altitude_ft, d.on_ground)
+            (self.engine(&d), d.altitude_ft)
         };
-        let flow_kg_s = fuel_flow_kg_s(throttle_pos);
-        let rpm = engine_rpm(throttle_pos);
         let mut v = self.values.lock();
         let fuel = v
             .get(FUEL_KG.name)
@@ -99,7 +113,7 @@ impl SimpleToolBridge {
         v.insert(ENGINE_RPM.name.to_string(), rpm);
         // Once latched, has_crashed stays latched — matches X-Plane.
         let crashed_now = v.get(HAS_CRASHED.name).copied().unwrap_or(0.0) >= 0.5;
-        let hard_landing = on_ground && ias_kt < 20.0 && vs_ft_s * 60.0 < -1500.0;
+        let hard_landing = impact_fpm.is_some_and(|vs| vs < -1500.);
         let below_field = alt_ft < self.field_elevation_ft - 5.0;
         if !crashed_now && (hard_landing || below_field) {
             v.insert(HAS_CRASHED.name.to_string(), 1.0);
@@ -157,8 +171,8 @@ impl ToolBridge for SimpleToolBridge {
             // From throttle on read, not per tick: an eval's sim is paused
             // before its first tick while the pilot reads its first status,
             // and an airborne start must not read as an engine failure.
-            n if n == ENGINE_RPM.name => Some(engine_rpm(d.throttle_pos)),
-            n if n == FUEL_FLOW_KG_SEC.name => Some(fuel_flow_kg_s(d.throttle_pos)),
+            n if n == ENGINE_RPM.name => Some(self.engine(&d).0),
+            n if n == FUEL_FLOW_KG_SEC.name => Some(self.engine(&d).1),
             n if n == FLAP_HANDLE_DEPLOY_RATIO.name => {
                 Some(flap_setting_to_ratio(d.flap_index))
             }
@@ -169,7 +183,7 @@ impl ToolBridge for SimpleToolBridge {
                 Some(agl_ft.max(0.0) / M_TO_FT)
             }
             n if n == SIM_TIME_S.name => Some(d.time_s),
-            n if n == ON_GROUND_0.name => Some(if d.on_ground { 1.0 } else { 0.0 }),
+            n if n == ON_GROUND_ANY.name => Some(if d.on_ground { 1.0 } else { 0.0 }),
             _ => {
                 drop(d);
                 self.values.lock().get(name).copied()

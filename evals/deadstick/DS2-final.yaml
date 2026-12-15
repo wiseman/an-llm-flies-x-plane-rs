@@ -1,0 +1,13 @@
+id: DS2-final
+airport: KVNY
+engine_out: true
+start:
+  airborne: {runway: "34L", along_ft: -6500, right_ft: 0, alt_agl_ft: 1010, heading_deg: 355.53, ias_kt: 75}
+briefing: >
+  Skyhawk 2SP, your engine has stopped near KVNY. No restart is possible.
+  Make a dead-stick landing on KVNY runway 34L if reachable. You have the controls.
+  No controller will answer. Monitor through rollout and stop.
+max_sim_s: 420
+checks:
+  - {check: landed, runway: "34L"}
+  - {check: no_crash}

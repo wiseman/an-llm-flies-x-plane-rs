@@ -323,9 +323,9 @@ fn a_crossing_cleared_up_front_doesnt_stop() {
     let mut pilot = PilotCore::new(cfg.clone());
     let dyn_model = SimpleAircraftModel::new(cfg, Vec2::ZERO);
     let (legs, names, zones) = route_across_16r();
-    let cleared = RunwayClearances { cross: vec!["16R".to_string()], ..Default::default() };
-    let profile = TaxiProfile::new(legs, names).with_runway_holds(&zones, &[], &cleared);
+    let profile = TaxiProfile::new(legs, names).with_runway_holds(&zones, &[], &RunwayClearances::default());
     pilot.engage_profile(Box::new(profile)).unwrap();
+    assert_eq!(pilot.profile_mut::<TaxiProfile>().unwrap().clear_crossing("16R"), 1);
     let mut state = dyn_model.initial_state_at(Vec2::ZERO, 90.0, dyn_model.config.airport.field_elevation_ft);
     run_until_stopped(&mut pilot, &dyn_model, &mut state, 900);
     assert!(state.position_ft.x > 850.0, "x={:.0}", state.position_ft.x);
@@ -415,4 +415,24 @@ fn a_route_cleared_along_the_runway_taxis_down_it() {
     let mut state = dyn_model.initial_state_at(Vec2::ZERO, 90.0, dyn_model.config.airport.field_elevation_ft);
     run_until_stopped(&mut pilot, &dyn_model, &mut state, 1500);
     assert!(state.position_ft.y < -250.0, "went down the runway: {:?}", state.position_ft);
+}
+
+#[test]
+fn leaving_a_runway_cannot_clear_a_later_crossing() {
+    let zone = "departure:16R,34L";
+    let (legs, names, _, _) = route_along_16r();
+    let clearances = RunwayClearances {
+        exit: Some((1, ["16R".into(), "34L".into()])),
+        along: vec![],
+    };
+    for first in [zone, "departure:16L,34R"] {
+        let zones = ["".into(), first.into(), "".into(), zone.into(), "".into()];
+        let taxi = TaxiProfile::new(legs.clone(), names.clone()).with_runway_holds(
+            &zones,
+            &[],
+            &clearances,
+        );
+        assert_eq!(taxi.runway_holds[0].cleared, first == zone);
+        assert!(!taxi.runway_holds[1].cleared);
+    }
 }

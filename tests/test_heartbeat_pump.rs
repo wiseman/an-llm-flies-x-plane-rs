@@ -8,7 +8,7 @@ use xplane_pilot::config::load_default_config_bundle;
 use xplane_pilot::core::mission_manager::{PilotCore, StatusSnapshot};
 use xplane_pilot::core::profiles::HeadingHoldProfile;
 use xplane_pilot::live_runner::{FakeClock, HeartbeatPump};
-use xplane_pilot::llm::conversation::{coalesce_queued, IncomingMessage, IncomingSource};
+use xplane_pilot::llm::conversation::{with_status, IncomingMessage, IncomingSource};
 use xplane_pilot::llm::tools::ToolContext;
 use xplane_pilot::types::{AircraftState, FlightPhase, Vec2};
 
@@ -25,7 +25,6 @@ fn make_snapshot(
     state.heading_deg = 270.0;
     state.track_deg = 270.0;
     state.ias_kt = 90.0;
-    state.tas_kt = 90.0;
     state.gs_kt = 90.0;
     state.ground_velocity_ft_s = Vec2::ZERO;
     state.throttle_pos = 0.55;
@@ -330,6 +329,7 @@ fn suppress_idle_heartbeat_zero_clears_window() {
 #[test]
 fn heartbeat_embeds_status_json() {
     let (pilot, clock, rx, pump) = setup();
+    pilot.lock().engage_airborne_holds(270., 2500., 90.);
     pilot.lock().latest_snapshot = Some(make_snapshot(
         &["heading_hold", "altitude_hold", "speed_hold"],
         None,
@@ -345,9 +345,8 @@ fn heartbeat_embeds_status_json() {
     // The pump sends the reason; the status is attached at delivery.
     assert_eq!(msgs[0].text, "periodic check-in");
     let ctx = ToolContext::new(pilot.clone(), load_default_config_bundle());
-    let (_tx, empty) = crossbeam_channel::unbounded();
-    let delivered = coalesce_queued(msgs[0].clone(), &empty, &ctx);
-    let text = &delivered[0].text;
+    let delivered = with_status(&msgs[0], &ctx);
+    let text = &delivered.text;
     let payload_start = text.find(" | status=").unwrap() + " | status=".len();
     let payload: serde_json::Value = serde_json::from_str(&text[payload_start..]).unwrap();
     assert_eq!(

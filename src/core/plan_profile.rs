@@ -296,6 +296,10 @@ impl PlanProfile {
     pub fn apply(&mut self, delta: CompiledDelta, state: &AircraftState) -> Vec<String> {
         let mut notes = Vec::new();
         let fresh = self.steps.is_empty() && self.constraints.is_empty() && self.t_s == 0.0;
+        if delta.replace || delta.steps.is_some() || delta.go_around {
+            self.gates.clear();
+            self.permits.clear();
+        }
         if delta.replace {
             if !self.constraints.is_empty() || !self.reports.is_empty() {
                 notes.push("earlier constraints and reports dropped (new clearance)".into());
@@ -605,12 +609,12 @@ impl PlanProfile {
         let kind = self.steps[self.idx].kind.clone();
         match &kind {
             RStepKind::Heading { heading_deg, turn } => {
-                run.target_track_deg = Some(heading_deg.unwrap_or(state.track_deg));
+                run.target_track_deg = Some(heading_deg.unwrap_or(state.heading_deg));
                 run.dir_lock = *turn;
             }
             RStepKind::Turn { dir, by_deg, to_deg } => {
                 let target = match (by_deg, to_deg) {
-                    (Some(b), _) => state.track_deg + dir.sign() * b,
+                    (Some(b), _) => state.heading_deg + dir.sign() * b,
                     (None, Some(t)) => *t,
                     _ => state.track_deg,
                 };
@@ -666,7 +670,8 @@ impl PlanProfile {
         let Some(run) = &mut self.run else { return false };
         match &self.steps[self.idx].kind {
             RStepKind::Turn { .. } => run.target_track_deg.is_some_and(|t| {
-                run.dir_lock.is_none() && wrap_degrees_180(t - state.track_deg).abs() < TURN_DONE_DEG
+                run.dir_lock.is_none()
+                    && wrap_degrees_180(t - state.heading_deg).abs() < TURN_DONE_DEG
             }),
             RStepKind::Direct { target } => {
                 let p = target.geom.anchor();
@@ -715,7 +720,7 @@ impl PlanProfile {
         self.pattern.as_ref().and_then(|r| leg_for_phase(r.pf.phase))
     }
 
-    fn vertical_limits(&self) -> (f64, f64) {
+    pub(super) fn vertical_limits(&self) -> (f64, f64) {
         let mut lo = f64::NEG_INFINITY;
         let mut hi = f64::INFINITY;
         for c in &self.constraints {
@@ -778,6 +783,37 @@ impl PlanProfile {
             }
         }
         self.events.extend(events);
+    }
+
+    pub(super) fn pending_gates(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut collect = |c: &RCond| c.pending_gates(&self.gates, &mut names);
+        for c in &self.constraints {
+            if !c.ended {
+                if let Some(u) = &c.until {
+                    collect(u);
+                }
+            }
+        }
+        // A plan can be amended again before the next guidance tick. Inspect
+        // the current step and turn even if they haven't been armed yet.
+        if let Some(t) = self.pattern.as_ref().and_then(|r| {
+            if r.takeoff_only {
+                return None;
+            }
+            let leg = next_turn(r.pf.phase)?;
+            r.pattern.triggers.get(&leg)
+        }) {
+            for c in [&t.when, &t.earliest, &t.latest].into_iter().flatten() {
+                collect(c);
+            }
+        }
+        if let Some(c) = self.steps.get(self.idx).and_then(|s| s.until.as_ref()) {
+            collect(c);
+        }
+        names.sort();
+        names.dedup();
+        names
     }
 
     fn open_items(&self) -> Vec<String> {
@@ -918,12 +954,19 @@ impl PlanProfile {
         let steps = std::mem::take(&mut self.steps);
         let step = steps.get(self.idx);
         let step_kind = step.map(|s| &s.kind);
+        let heading_mode = matches!(
+            step_kind,
+            Some(RStepKind::Heading { .. } | RStepKind::Turn { .. })
+        );
         let mut holding_short = false;
         let (mut bank, mut track) = match (step_kind, &mut self.run) {
             (Some(RStepKind::Heading { .. }) | Some(RStepKind::Turn { .. }), Some(run)) => {
                 let target = run.target_track_deg.unwrap_or(self.hold_track_deg);
                 self.hold_track_deg = target;
-                (track_hold_bank(state.track_deg, target, &mut run.dir_lock, max_bank), target)
+                (
+                    track_hold_bank(state.heading_deg, target, &mut run.dir_lock, max_bank),
+                    target,
+                )
             }
             (Some(RStepKind::Direct { target }) | Some(RStepKind::Toward { target }), _) => {
                 let mut aim = target.geom.anchor();
@@ -1029,12 +1072,13 @@ impl PlanProfile {
             bank = clamp(bank, -5.0, 5.0);
         }
         // Never hold lower than MIN_HOLD_AGL_FT above the ground below.
-        let floor = state.alt_msl_ft - state.alt_agl_ft + MIN_HOLD_AGL_FT;
+        let height = state.alt_radio_agl_ft.unwrap_or(state.alt_agl_ft);
+        let floor = state.alt_msl_ft - height + MIN_HOLD_AGL_FT;
         let wanted = self.clamp_altitude(self.alt_goal());
         let at_floor = !state.on_ground && wanted < floor;
         if at_floor && !self.at_altitude_floor {
             self.event(format!(
-                "holding {floor:.0} ({MIN_HOLD_AGL_FT:.0} ft above the ground): the plan's altitude {wanted:.0} is too low"
+                "holding {floor:.0} ({MIN_HOLD_AGL_FT:.0} ft above the height reference): the plan's altitude {wanted:.0} is too low"
             ));
         }
         self.at_altitude_floor = at_floor;
@@ -1050,8 +1094,8 @@ impl PlanProfile {
             lateral_mode: Some(LateralMode::TrackHold),
             vertical_mode: Some(VerticalMode::Tecs),
             target_bank_deg: Some(bank),
-            target_track_deg: Some(track),
-            target_heading_deg: Some(track),
+            target_track_deg: (!heading_mode).then_some(track),
+            target_heading_deg: heading_mode.then_some(track),
             target_altitude_ft: Some(alt),
             target_speed_kt: Some(self.speed_kt),
             throttle_limit: Some((0.0, 1.0)),
@@ -1394,10 +1438,11 @@ impl GuidanceProfile for PlanProfile {
         let leg = self.current_leg();
         let leg_time = self.pattern.as_ref().map(|r| r.leg_since_s).unwrap_or(0.0);
         let gates = self.gates.clone();
+        let consumed = HashSet::new();
         let frame = self.traffic_frame();
         let views = Arc::new(self.traffic.snapshot().iter().map(|t| traffic_view(&frame, t)).collect::<Vec<_>>());
         self.traffic_views = views.clone();
-        let ctx = EvalCtx {
+        let mut ctx = EvalCtx {
             position_ft: state.position_ft,
             prev_position_ft: prev,
             track_deg: state.track_deg,
@@ -1436,6 +1481,10 @@ impl GuidanceProfile for PlanProfile {
                     }
                     _ => {}
                 }
+                self.gates.clear();
+                // A subsequent instantaneous step in this very tick must
+                // not see the gate just consumed by the preceding step.
+                ctx.gates = &consumed;
                 self.idx += 1;
                 self.run = None;
                 self.event(format!("done: {text}"));
@@ -1457,6 +1506,9 @@ impl GuidanceProfile for PlanProfile {
             let before = run.pf.phase;
             let mut tick = run.pf.contribute(state, dt);
             let after = run.pf.phase;
+            if before != after {
+                self.gates.clear();
+            }
             if run.last_phase != Some(after) {
                 run.leg_since_s = 0.0;
                 run.last_phase = Some(after);

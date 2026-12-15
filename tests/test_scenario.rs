@@ -311,3 +311,40 @@ fn arrival_plan_rolls_out_exits_and_parks_without_further_input() {
     let heading_err = wrap_degrees_180(r.raw.heading_deg - spot_heading).abs();
     assert!(heading_err < 30.0, "heading off by {heading_err:.0}°");
 }
+
+#[test]
+fn powered_roundout_limits_sink_float_and_total_runway_used() {
+    // Limits for this simulated C172 and flat test field. Include the stop
+    // so a lower sink rate cannot hide a longer high-speed rollout.
+    for crosswind in [-10., 0., 10.] {
+        for tailwind in [-8., 0., 5.] {
+            for dt in [0.1, 0.2] {
+                let mut runner = ScenarioRunner::new(load_default_config_bundle())
+                    .with_wind(Vec2::new(crosswind, tailwind));
+                runner.dt = dt;
+                let r = runner.run();
+                let case = format!("crosswind {crosswind}, tailwind {tailwind}, dt {dt}");
+                assert!(r.success, "{case}: {:?}", r.phases_seen);
+                assert!(!r.phases_seen.contains(&FlightPhase::GoAround), "{case}");
+                let ro = r
+                    .history
+                    .iter()
+                    .find(|s| s.phase == FlightPhase::Roundout)
+                    .unwrap();
+                let touchdown = r.touchdown_runway_x_ft.unwrap();
+                let sink = r.touchdown_sink_fpm.unwrap();
+                let stop = r.history.last().unwrap();
+                assert_eq!(ro.throttle_cmd, 0., "{case}");
+                assert!((-240.0..0.0).contains(&sink), "{case}: sink {sink}");
+                let float = touchdown - ro.runway_x_ft;
+                assert!((0.0..580.0).contains(&float), "{case}: float {float}");
+                assert!(stop.gs_kt < 1.0, "{case}");
+                assert!(
+                    stop.runway_x_ft < 1600.,
+                    "{case}: stop {}",
+                    stop.runway_x_ft
+                );
+            }
+        }
+    }
+}

@@ -423,6 +423,8 @@ impl Default for GuidanceTargets {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ActuatorCommands {
+    /// Output enable bits. An absent axis MUST NOT be written, even as zero.
+    pub axes: crate::core::profiles::AxisSet,
     pub aileron: f64,
     pub elevator: f64,
     pub rudder: f64,
@@ -483,7 +485,6 @@ pub struct AircraftState {
     pub q_rad_s: f64,
     pub r_rad_s: f64,
     pub ias_kt: f64,
-    pub tas_kt: f64,
     pub gs_kt: f64,
     pub vs_fpm: f64,
     pub ground_velocity_ft_s: Vec2,
@@ -521,7 +522,6 @@ impl AircraftState {
             q_rad_s: 0.0,
             r_rad_s: 0.0,
             ias_kt: 80.0,
-            tas_kt: 80.0,
             gs_kt: 80.0,
             vs_fpm: 0.0,
             ground_velocity_ft_s: heading_to_vector(0.0, 80.0 * KT_TO_FPS),

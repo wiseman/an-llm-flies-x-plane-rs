@@ -51,6 +51,11 @@ pub struct Scenario {
     /// Steady wind for the whole run.
     #[serde(default)]
     pub wind: Option<ScenarioWind>,
+    /// Engine stopped at handover and throughout the offline flight.
+    #[serde(default)]
+    pub engine_out: bool,
+    #[serde(default)]
+    pub engine_out_at_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -272,6 +277,8 @@ impl AirborneStart {
 /// goes out `delay_s` later. `when` and `elapsed` count from arming.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ScenarioMessage {
+    #[serde(default)]
+    pub grant: Option<String>,
     /// Name for `after` and the demo timeline.
     #[serde(default)]
     pub id: Option<String>,

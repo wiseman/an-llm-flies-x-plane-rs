@@ -239,7 +239,7 @@ fn categorize(raw: &[RawEntry], input: &std::path::Path) -> (Meta, Vec<TimedEven
                 // tokens in=... out=... accounting — drop.
             }
             "heartbeat" => {
-                let summary = body.split(" | status=").next().unwrap_or(body).trim();
+                let summary = xplane_pilot::bus::heartbeat_reason(body).trim();
                 if summary == "periodic check-in" {
                     continue;
                 }

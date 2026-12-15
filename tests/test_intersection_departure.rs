@@ -79,6 +79,18 @@ fn make_ctx(bridge: Arc<dyn ToolBridge>, cache: &TempDir) -> ToolContext {
     let cfg = load_default_config_bundle();
     let pilot = Arc::new(PLMutex::new(PilotCore::new(cfg.clone())));
     let mut ctx = ToolContext::new(pilot, cfg);
+    use xplane_pilot::sim::datarefs::{LATITUDE_DEG, LONGITUDE_DEG};
+    if let (Some(lat), Some(lon)) = (
+        bridge.get_dataref_value(LATITUDE_DEG.name),
+        bridge.get_dataref_value(LONGITUDE_DEG.name),
+    ) {
+        let mut snap = xplane_pilot::core::mission_manager::StatusSnapshot::synthetic_default();
+        snap.state.on_ground = true;
+        snap.state.gs_kt = 0.;
+        snap.state.position_ft =
+            xplane_pilot::sim::xplane_bridge::geodetic_offset_ft(lat, lon, bridge.georef());
+        ctx.pilot.lock().latest_snapshot = Some(snap);
+    }
     ctx.bridge = Some(bridge);
     ctx.apt_dat_cache_dir = Some(cache.path().to_path_buf());
     ctx

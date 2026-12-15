@@ -116,26 +116,8 @@ impl TrafficMover {
     }
 }
 
-/// Fly `profile` (the plan with the change applied) from `state` for up
-/// to `horizon_s`, or until it lands and stops or completes.
-pub fn preview(
-    config: &ConfigBundle,
-    mut profile: PlanProfile,
-    state: &AircraftState,
-    traffic: Vec<TrafficTarget>,
-    horizon_s: f64,
-) -> Preview {
-    let frame = RunwayFrame::new(config.airport.runway.clone());
-    let field = config.airport.field_elevation_ft;
-    let mover = TrafficMover { start: traffic, frame: frame.clone(), field_elevation_ft: field };
-    let picture = TrafficPicture::default();
-    picture.set(mover.at(0.0));
-    profile = profile.with_traffic(picture.clone());
-
-    let model = SimpleAircraftModel::new(config.clone(), Vec2::ZERO);
-    let mut pilot = PilotCore::new(config.clone());
-    pilot.traffic = picture.clone();
-    let mut raw = DynamicsState {
+pub(crate) fn raw_from_state(state: &AircraftState) -> DynamicsState {
+    DynamicsState {
         position_ft: state.position_ft,
         altitude_ft: state.alt_msl_ft,
         agl_ft: None,
@@ -155,7 +137,29 @@ pub fn preview(
         gear_down: state.gear_down,
         sideslip_deg: 0.0,
         parking_brake: 0.0,
-    };
+    }
+}
+
+/// Fly `profile` (the plan with the change applied) from `state` for up
+/// to `horizon_s`, or until it lands and stops or completes.
+pub fn preview(
+    config: &ConfigBundle,
+    mut profile: PlanProfile,
+    state: &AircraftState,
+    traffic: Vec<TrafficTarget>,
+    horizon_s: f64,
+) -> Preview {
+    let frame = RunwayFrame::new(config.airport.runway.clone());
+    let field = config.airport.field_elevation_ft;
+    let mover = TrafficMover { start: traffic, frame: frame.clone(), field_elevation_ft: field };
+    let picture = TrafficPicture::default();
+    picture.set(mover.at(0.0));
+    profile = profile.with_traffic(picture.clone());
+
+    let model = SimpleAircraftModel::new(config.clone(), Vec2::ZERO);
+    let mut pilot = PilotCore::new(config.clone());
+    pilot.traffic = picture.clone();
+    let mut raw = raw_from_state(state);
     let _ = pilot.update(&raw, DT);
     let mut out = Preview::default();
     if let Err(e) = pilot.engage_profile(Box::new(profile)) {

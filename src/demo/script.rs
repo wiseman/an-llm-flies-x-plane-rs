@@ -297,6 +297,8 @@ impl DemoScript {
             traffic: Vec::new(),
             sequential: self.sequential,
             wind: self.wind,
+            engine_out: false,
+            engine_out_at_s: None,
         }
     }
 

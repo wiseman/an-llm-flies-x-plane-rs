@@ -5,8 +5,7 @@
 //! can measure LLM performance (turn count, tool calls, success/failure,
 //! crash/timeout) across prompt or tool changes without burning X-Plane
 //! real-time. Sim time drives the heartbeat clock, and sim advancement
-//! pauses while the LLM worker is busy — so `sleep(N)` means exactly N
-//! sim seconds regardless of model latency.
+//! depends on the selected pilot latency policy. Idle flight is accelerated.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -46,6 +45,7 @@ pub enum OutcomeSource {
     /// groundspeed < threshold, or the `park` profile in
     /// `completed_profiles`.
     AutoSuccess,
+    ScenarioEnded,
     /// `has_crashed` dataref set, or altitude well below field
     /// elevation.
     AutoCrash,
@@ -90,6 +90,13 @@ impl MissionOutcome {
             source: OutcomeSource::AutoCrash,
         }
     }
+    pub fn scenario_ended(success: bool, summary: impl Into<String>) -> Self {
+        Self {
+            success,
+            summary: summary.into(),
+            source: OutcomeSource::ScenarioEnded,
+        }
+    }
     pub fn timeout_sim(summary: impl Into<String>) -> Self {
         Self {
             success: false,
@@ -120,8 +127,51 @@ pub fn try_send_outcome(tx: &Sender<MissionOutcome>, outcome: MissionOutcome) {
     let _ = tx.try_send(outcome);
 }
 
+/// How much flight time elapses while processing a pilot message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PilotLatency {
+    #[default]
+    Paused,
+    Measured,
+    Fixed(f64),
+}
+
+impl std::str::FromStr for PilotLatency {
+    type Err = &'static str;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "paused" => Ok(Self::Paused),
+            "measured" => Ok(Self::Measured),
+            _ => s
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n >= 0.)
+                .map(Self::Fixed)
+                .ok_or("expected paused, measured or nonnegative seconds"),
+        }
+    }
+}
+
+/// A fixed delay is a handshake: the worker yields N physics ticks after
+/// receiving an observation, then the world waits while it responds.
+pub(crate) struct PilotDelay {
+    ticks: usize,
+    remaining: AtomicUsize,
+}
+
+impl PilotDelay {
+    pub fn wait(&self, stop: &AtomicBool) {
+        self.remaining.store(self.ticks, Ordering::Release);
+        while self.remaining.load(Ordering::Acquire) > 0 && !stop.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EvalConfig {
+    pub latency: PilotLatency,
     /// ICAO airport ident where the aircraft starts + ultimately lands
     /// (e.g. "KWHP"). Looked up in `airports.parquet` for ARP +
     /// elevation, and in `runways.parquet` for the reference runway.
@@ -239,7 +289,6 @@ pub struct ResolvedStart {
 const SCRIPT_GRACE_S: f64 = 60.0;
 
 /// Runways and frequencies at the eval airport, for the simulated ATC.
-
 fn airport_brief(cfg: &EvalConfig) -> Result<String> {
     use crate::llm::tools::open_apt_dat_parquet;
     let cache = &cfg.apt_dat_cache_dir;
@@ -443,6 +492,7 @@ fn build_eval_config_bundle(
 /// doesn't have to pass a dozen args to a helper. Ownership/shares:
 /// everything here is either `Arc`-cloned or `Copy`-cheap.
 struct ControlLoopCtx {
+    measured: bool,
     /// While it's composing an answer, the sim runs at 1x.
     sim_atc: Option<Arc<SimAtc>>,
     dynamics: Arc<PLMutex<DynamicsState>>,
@@ -482,9 +532,7 @@ struct ControlLoopCtx {
     /// When each scripted message went out, for scoring.
     sent_at: Arc<PLMutex<Vec<Option<f64>>>>,
     input_tx: Sender<IncomingMessage>,
-    /// The pilot's inbox. The sim holds still while messages wait in it,
-    /// as it does while the LLM is thinking: a slow-starting worker (a
-    /// Claude Code child) mustn't let the sim run past its first message.
+    /// Include queued messages in pilot latency, even during worker startup.
     input_rx: Receiver<IncomingMessage>,
     samples: Arc<PLMutex<Vec<crate::eval_scenario::Sample>>>,
     scenario_end: Option<ScenarioEnd>,
@@ -565,8 +613,10 @@ fn sample_eval_track(
 /// budget expires). Returns the final outcome + peak AGL + final fuel.
 fn run_control_loop(mut ctx: ControlLoopCtx) -> (MissionOutcome, f64, f64) {
     let mut max_alt_agl_ft: f64 = 0.0;
+    let mut touchdown_on_pavement = None;
     let mut been_airborne = false;
     let wall_spin_sleep = Duration::from_millis(1);
+    let mut deadline: Option<Instant> = None;
     // Sample the track once per sim-second. `0.0` first-sample fires on
     // tick 1 since sim_time_s starts at 0 and monotonically increases.
     let mut next_track_sim_s: f64 = 0.0;
@@ -579,6 +629,12 @@ fn run_control_loop(mut ctx: ControlLoopCtx) -> (MissionOutcome, f64, f64) {
         max_alt_agl_ft: f64,
     ) -> (MissionOutcome, f64, f64) {
         ctx.llm_stop.store(true, Ordering::Release);
+        // The usual samples precede each dynamics step. Include its final
+        // result even on a crash or timeout, without ticking guidance again.
+        if let Some(rec) = &ctx.bus.replay {
+            let pilot = ctx.pilot.lock();
+            rec.sample(&ctx.dynamics.lock(), &pilot);
+        }
         let fuel = ctx
             .bridge
             .get_dataref_value(crate::sim::datarefs::FUEL_KG.name)
@@ -627,35 +683,74 @@ fn run_control_loop(mut ctx: ControlLoopCtx) -> (MissionOutcome, f64, f64) {
             return finish(&ctx, outcome, max_alt_agl_ft);
         }
 
-        // Sim is paused while the LLM deliberates so sleep(N) stays
-        // anchored to sim time.
-        if ctx.bus.is_llm_busy() || !ctx.input_rx.is_empty() {
+        let busy = !ctx.input_rx.is_empty() || ctx.bus.is_llm_busy();
+        let delayed = ctx
+            .bus
+            .delay
+            .as_ref()
+            .filter(|d| d.remaining.load(Ordering::Acquire) > 0);
+        if busy && !ctx.measured && delayed.is_none() {
+            deadline = None;
             thread::sleep(wall_spin_sleep);
             continue;
         }
+        // Keep a monotonic cadence only while waiting on a real participant.
+        // Never carry time debt into the next accelerated stretch.
+        if (busy && ctx.measured) || ctx.sim_atc.as_ref().is_some_and(|a| a.composing()) {
+            let next = *deadline.get_or_insert_with(Instant::now) + Duration::from_secs_f64(ctx.dt);
+            thread::sleep(next.saturating_duration_since(Instant::now()));
+            deadline = Some(next);
+            if ctx.measured && !ctx.outcome_rx.is_empty() {
+                continue;
+            }
+        } else {
+            deadline = None;
+        }
 
-        {
+        let impact = {
             let mut pilot = ctx.pilot.lock();
             let mut dyn_state = ctx.dynamics.lock();
             if let Some(t) = &ctx.traffic {
                 pilot.traffic.set(t.at(dyn_state.time_s));
             }
-            let (_, commands) = pilot.update(&dyn_state, ctx.dt);
-            ctx.model.step(&mut dyn_state, &commands, ctx.dt);
-        }
-        ctx.bridge.refresh_derived_datarefs(ctx.dt);
+            let failed = ctx.bridge.power_lost(dyn_state.time_s);
+            if failed {
+                dyn_state.throttle_pos = 0.;
+            }
+            pilot.observe_power(!failed, dyn_state.time_s, dyn_state.on_ground);
+            let (_, mut commands) = pilot.update(&dyn_state, ctx.dt);
+            if failed {
+                commands.throttle = 0.0;
+            }
+            if let Some(rec) = &ctx.bus.replay {
+                rec.sample(&dyn_state, &pilot);
+            }
+            let impact = ctx.model.step(&mut dyn_state, &commands, ctx.dt);
+            if let Some(rec) = &ctx.bus.replay {
+                rec.advance(dyn_state.time_s, impact);
+            }
+            if impact.is_some() {
+                touchdown_on_pavement = Some(
+                    pilot
+                        .runway_frame
+                        .on_runway_surface(dyn_state.position_ft, 0.),
+                );
+            }
+            impact
+        };
+        ctx.bridge.after_step(ctx.dt, impact);
         ctx.sim_clock.advance_secs(ctx.dt);
         ctx.pump.check_and_emit();
-        // A radio call is waiting for the controller: real time, so its
-        // thinking reads as a radio delay of seconds, not minutes.
-        if ctx.sim_atc.as_ref().is_some_and(|a| a.composing()) {
-            thread::sleep(Duration::from_secs_f64(ctx.dt));
-        }
 
         // Update airborne tracking + auto-detection state.
         let (on_ground, alt_ft, gs_kt, phase_now, sim_time_s) = {
+            let phase = ctx
+                .pilot
+                .lock()
+                .latest_snapshot
+                .as_ref()
+                .and_then(|s| s.phase);
             let d = ctx.dynamics.lock();
-            let phase = ctx.pilot.lock().latest_snapshot.as_ref().and_then(|s| s.phase);
             (
                 d.on_ground,
                 d.altitude_ft,
@@ -672,7 +767,22 @@ fn run_control_loop(mut ctx: ControlLoopCtx) -> (MissionOutcome, f64, f64) {
             been_airborne = true;
         }
 
-        if ctx.scenario_end.is_some() {
+        // Auto-detect crash.
+        let crashed = ctx
+            .bridge
+            .get_dataref_value(HAS_CRASHED.name)
+            .map(|v| v >= 0.5)
+            .unwrap_or(false);
+        if crashed {
+            let outcome = MissionOutcome::auto_crash(format!(
+                "has_crashed set at t_sim={:.1}s phase={:?}",
+                sim_time_s, phase_now
+            ));
+            let _ = ctx.outcome_tx.try_send(outcome.clone());
+            return finish(&ctx, outcome, max_alt_agl_ft);
+        }
+
+        if let Some(end) = ctx.scenario_end {
             let (pos, track, bank_deg, vs_fpm) = {
                 let d = ctx.dynamics.lock();
                 let trk = if d.ground_velocity_ft_s.length() > 1.0 {
@@ -706,6 +816,16 @@ fn run_control_loop(mut ctx: ControlLoopCtx) -> (MissionOutcome, f64, f64) {
                     *ctx.sent_at.lock() = schedule.sent_at.clone();
                 }
                 for (i, m) in due {
+                    if let Some(token) = &m.grant {
+                        let grant = ctx
+                            .pilot
+                            .lock()
+                            .supervisor
+                            .authorize(token, "scenario", sim_time_s);
+                        if let Err(e) = grant {
+                            ctx.bus.push_log_kind(LogKind::Error, e.to_string());
+                        }
+                    }
                     if let Some(text) = &m.atc {
                         ctx.bus.push_log_kind(LogKind::System, format!("[scenario msg {i} t={sim_time_s:.0}s] ATC: {text}"));
                         ctx.bus.push_radio(format!("[atc] {text}"));
@@ -717,15 +837,20 @@ fn run_control_loop(mut ctx: ControlLoopCtx) -> (MissionOutcome, f64, f64) {
                     }
                 }
             }
-            let end = ctx.scenario_end.unwrap();
             let script_done = ctx.schedule.as_ref().is_none_or(|s| s.all_sent(sim_time_s, SCRIPT_GRACE_S));
             if end.on_landed && script_done && been_airborne && on_ground && gs_kt < 3.0 {
-                let outcome = MissionOutcome::auto_success(format!("landed and stopped at t_sim={sim_time_s:.1}s"));
+                let outcome = MissionOutcome::scenario_ended(
+                    touchdown_on_pavement == Some(true),
+                    format!("rollout below 3 kt at t_sim={sim_time_s:.1}s; touchdown on pavement={touchdown_on_pavement:?}"),
+                );
                 let _ = ctx.outcome_tx.try_send(outcome.clone());
                 return finish(&ctx, outcome, max_alt_agl_ft);
             }
             if end.after_s.is_some_and(|t| sim_time_s >= t) {
-                let outcome = MissionOutcome::auto_success(format!("scenario time reached at t_sim={sim_time_s:.1}s"));
+                let outcome = MissionOutcome::scenario_ended(
+                    true,
+                    format!("scenario time reached at t_sim={sim_time_s:.1}s"),
+                );
                 let _ = ctx.outcome_tx.try_send(outcome.clone());
                 return finish(&ctx, outcome, max_alt_agl_ft);
             }
@@ -751,21 +876,6 @@ fn run_control_loop(mut ctx: ControlLoopCtx) -> (MissionOutcome, f64, f64) {
                 );
                 next_track_sim_s += track_period_sim_s;
             }
-        }
-
-        // Auto-detect crash.
-        let crashed = ctx
-            .bridge
-            .get_dataref_value(HAS_CRASHED.name)
-            .map(|v| v >= 0.5)
-            .unwrap_or(false);
-        if crashed {
-            let outcome = MissionOutcome::auto_crash(format!(
-                "has_crashed set at t_sim={:.1}s phase={:?}",
-                sim_time_s, phase_now
-            ));
-            let _ = ctx.outcome_tx.try_send(outcome.clone());
-            return finish(&ctx, outcome, max_alt_agl_ft);
         }
 
         // Auto-success: been airborne, now stopped with parking brake
@@ -798,6 +908,9 @@ fn run_control_loop(mut ctx: ControlLoopCtx) -> (MissionOutcome, f64, f64) {
             ));
             let _ = ctx.outcome_tx.try_send(outcome.clone());
             return finish(&ctx, outcome, max_alt_agl_ft);
+        }
+        if let Some(delay) = delayed {
+            delay.remaining.fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -841,7 +954,21 @@ pub fn run_eval_with_brain(
     let track_kml_path = cfg.output_dir.join(format!("{}.kml", cfg.session_stem));
 
     let file_log = Arc::new(FileLog::new(&log_path).context("opening file log")?);
-    let bus = SimBus::with_file_log(cfg.verbose, file_log.clone());
+    anyhow::ensure!(
+        cfg.dt.is_finite() && cfg.dt > 0.,
+        "dt must be positive and finite"
+    );
+    let mut bus = SimBus::with_file_log(cfg.verbose, file_log.clone());
+    let replay = Arc::new(crate::replay::Recorder::default());
+    bus.replay = Some(replay.clone());
+    if let PilotLatency::Fixed(seconds) = cfg.latency {
+        anyhow::ensure!(seconds.is_finite() && seconds >= 0., "invalid fixed delay");
+        bus.delay = Some(Arc::new(PilotDelay {
+            ticks: (seconds / cfg.dt).ceil() as usize,
+            remaining: AtomicUsize::new(0),
+        }));
+    }
+    bus.push_log_kind(LogKind::System, format!("pilot latency: {:?}", cfg.latency));
     bus.push_log_kind(
         LogKind::System,
         format!("eval session: {}", cfg.session_stem),
@@ -931,12 +1058,24 @@ pub fn run_eval_with_brain(
         dyn_initial.ground_velocity_ft_s =
             crate::types::heading_to_vector(a.heading_deg, a.ias_kt * crate::types::KT_TO_FPS);
     }
+    let engine_out = cfg.scenario.as_ref().is_some_and(|s| s.engine_out);
+    if engine_out {
+        anyhow::ensure!(
+            airborne_start.is_some(),
+            "engine_out requires an airborne start"
+        );
+    }
     let dynamics = Arc::new(PLMutex::new(dyn_initial));
-    let bridge = Arc::new(SimpleToolBridge::new(
-        dynamics.clone(),
-        georef,
-        resolved.field_elevation_ft,
-    ));
+    let mut bridge = SimpleToolBridge::new(dynamics.clone(), georef, resolved.field_elevation_ft);
+    let scheduled = cfg.scenario.as_ref().and_then(|s| s.engine_out_at_s);
+    if let Some(t) = scheduled {
+        anyhow::ensure!(
+            !engine_out && t.is_finite() && t >= 0.,
+            "use one engine failure time >= 0"
+        );
+    }
+    bridge.engine_out_at_s = if engine_out { Some(0.) } else { scheduled };
+    let bridge = Arc::new(bridge);
     let tool_bridge: Arc<dyn ToolBridge> = bridge.clone();
 
     // --- pilot + bus wiring ---
@@ -991,6 +1130,7 @@ pub fn run_eval_with_brain(
     };
 
     let tool_ctx = Arc::new(ToolContext {
+        observed_revision: Default::default(),
         pilot: pilot_arc.clone(),
         bridge: Some(tool_bridge),
         config: Arc::new(PLMutex::new(eval_config.clone())),
@@ -1018,15 +1158,24 @@ pub fn run_eval_with_brain(
     // calls `sleep` — burning turns on uninitialized state.
     {
         let mut pilot = pilot_arc.lock();
-        let dyn_state = dynamics.lock();
+        let mut dyn_state = dynamics.lock();
+        let failed = bridge.power_lost(dyn_state.time_s);
+        if failed {
+            dyn_state.throttle_pos = 0.0;
+            bus.push_log_kind(LogKind::Safety, "Engine out at handover · thrust disabled");
+        }
         let _ = pilot.update(&dyn_state, cfg.dt);
-        // An airborne start hands over with the autopilot holding
-        // heading, altitude and speed, so nothing coasts while the pilot
-        // reads the briefing.
+        // Give the supervisor control before the pilot reads the briefing.
         if airborne_start.is_some() {
             pilot.engage_airborne_holds(dyn_state.heading_deg, dyn_state.altitude_ft, dyn_state.ias_kt);
+            // A known failure at handover must be visible even while sim time
+            // is paused. Later failures still go through observe_power.
+            if failed {
+                pilot.lose_power();
+            }
             let _ = pilot.update(&dyn_state, cfg.dt);
         }
+        replay.sample(&dyn_state, &pilot);
     }
 
     // Scenario plumbing: scripted messages (resolved against the same
@@ -1119,6 +1268,7 @@ pub fn run_eval_with_brain(
     let control_stop = Arc::new(AtomicBool::new(false));
     let cache_stats = llm_cache_stats;
     let ctrl_ctx = ControlLoopCtx {
+        measured: cfg.latency == PilotLatency::Measured,
         dynamics: dynamics.clone(),
         model,
         pilot: pilot_arc.clone(),
@@ -1306,6 +1456,11 @@ pub fn run_eval_with_brain(
         "parking_spot": cfg.parking_spot,
         "initial_runway_frame_ident": resolved.runway_ident,
         "llm_provider": cfg.llm_provider.as_str(),
+        "latency": cfg.latency,
+        "engine_out": engine_out,
+        "engine_out_at_s":scheduled,
+        "dt": cfg.dt,
+        "pilot_turns": replay.turns(),
         "llm_model": cfg.llm_model,
         "outcome": {
             "success": outcome.success,
@@ -1334,6 +1489,10 @@ pub fn run_eval_with_brain(
     std::fs::write(&summary_path, serde_json::to_string_pretty(&summary)?)
         .with_context(|| format!("writing {}", summary_path.display()))?;
 
+    let replay_path = cfg.output_dir.join(format!("{}.html", cfg.session_stem));
+    replay
+        .write(&replay_path, &summary)
+        .context("writing flight replay")?;
     bus.close();
 
     Ok(EvalResult {

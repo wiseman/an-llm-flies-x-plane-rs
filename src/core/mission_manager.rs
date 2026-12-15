@@ -175,6 +175,7 @@ impl SurfaceElevation {
 #[derive(Debug, Clone)]
 pub struct StatusSnapshot {
     pub t_sim: f64,
+    pub supervision: super::supervisor::Supervisor,
     pub active_profiles: Vec<String>,
     pub phase: Option<FlightPhase>,
     pub state: AircraftState,
@@ -234,10 +235,12 @@ impl StatusSnapshot {
     pub fn synthetic_default() -> Self {
         StatusSnapshot {
             t_sim: 0.0,
+            supervision: Default::default(),
             active_profiles: Vec::new(),
             phase: None,
             state: AircraftState::synthetic_default(),
             last_commands: ActuatorCommands {
+                axes: crate::core::profiles::AxisSet::ALL,
                 aileron: 0.0,
                 elevator: 0.0,
                 rudder: 0.0,
@@ -304,7 +307,7 @@ impl<T: Copy + PartialEq> CockpitSetting<T> {
         self.value
     }
 
-    /// A tool wrote `value` to the sim directly (so it takes effect even
+    /// A tool sent `value` to the sim directly (so it takes effect even
     /// while the sim is paused): record it without sending it again.
     pub fn note_written(&mut self, value: T) {
         self.value = Some(value);
@@ -327,6 +330,7 @@ impl<T: Copy + PartialEq> CockpitSetting<T> {
 }
 
 pub struct PilotCore {
+    pub supervisor: super::supervisor::Supervisor,
     pub config: ConfigBundle,
     pub runway_frame: RunwayFrame,
     pub bank_controller: BankController,
@@ -430,6 +434,7 @@ impl PilotCore {
             flare_controller: flare,
             nose_wheel_controller: NoseWheelController::new(),
             ground_speed_controller: GroundSpeedController::new(),
+            supervisor: Default::default(),
             active_profiles: idle,
             latest_snapshot: None,
             last_known_phase: None,
@@ -488,6 +493,7 @@ impl PilotCore {
         &mut self,
         new_profiles: Vec<Box<dyn GuidanceProfile>>,
     ) -> Result<Vec<String>, PreemptionRefused> {
+        self.allow_replacement(&new_profiles)?;
         let claimed = new_profiles
             .iter()
             .fold(AxisSet::NONE, |acc, p| acc.union(p.owns()));
@@ -504,6 +510,7 @@ impl PilotCore {
         config: ConfigBundle,
         new_profiles: Vec<Box<dyn GuidanceProfile>>,
     ) -> Result<Vec<String>, PreemptionRefused> {
+        self.allow_replacement(&new_profiles)?;
         let claimed = new_profiles
             .iter()
             .fold(AxisSet::NONE, |acc, p| acc.union(p.owns()));
@@ -534,6 +541,13 @@ impl PilotCore {
         // A measured surface belongs to its runway.
         if self.surface.as_ref().is_some_and(|s| s.runway != self.config.airport.runway.threshold_ft) {
             self.surface = None;
+        }
+        let field = self.field_elevation_ft();
+        if let Some(snap) = &mut self.latest_snapshot {
+            super::state_estimator::change_reference(&mut snap.state, &self.config, &self.runway_frame, field);
+            snap.airport_ident = self.config.airport.airport.clone();
+            snap.runway_id = self.runway_frame.runway.id.clone();
+            snap.field_elevation_ft = Some(field);
         }
     }
 
@@ -577,7 +591,7 @@ impl PilotCore {
         }
     }
 
-    fn push_event(&mut self, text: String) {
+    pub(super) fn push_event(&mut self, text: String) {
         push_event(&mut self.event_seq, &mut self.event_log, text);
     }
 
@@ -599,7 +613,11 @@ impl PilotCore {
 
     /// Unchecked install, used directly for profile hand-offs: a profile
     /// replacing itself has consented by definition.
-    fn install_profiles(&mut self, new_profiles: Vec<Box<dyn GuidanceProfile>>) -> Vec<String> {
+    pub(super) fn install_profiles(
+        &mut self,
+        new_profiles: Vec<Box<dyn GuidanceProfile>>,
+    ) -> Vec<String> {
+        self.supervisor.revise();
         let new_names: BTreeSet<&'static str> = new_profiles.iter().map(|p| p.name()).collect();
         let mut all_displaced: BTreeSet<String> = BTreeSet::new();
         for profile in new_profiles {
@@ -624,6 +642,7 @@ impl PilotCore {
     /// idle profiles; returns the names of the idles added. Refused if the
     /// profile isn't preemptible right now.
     pub fn disengage_profile(&mut self, name: &str) -> Result<Vec<String>, PreemptionRefused> {
+        self.allow_disengage(name)?;
         self.check_preemptible(|p| p.name() == name)?;
         let mut removed_owns = AxisSet::NONE;
         let mut retained: Vec<Box<dyn GuidanceProfile>> = Vec::with_capacity(self.active_profiles.len());
@@ -638,6 +657,7 @@ impl PilotCore {
             self.active_profiles = retained;
             return Ok(vec![]);
         }
+        self.supervisor.revise();
         let covered = retained
             .iter()
             .fold(AxisSet::NONE, |acc, p| acc.union(p.owns()));
@@ -688,14 +708,22 @@ impl PilotCore {
             .runway
             .take()
             .unwrap_or_else(|| self.runway_frame.runway.clone());
+        let roundout_height_ft = match (overlay.roundout, &self.latest_snapshot) {
+            (Some(mode), Some(s)) => mode.height_ft(&self.config.flare, &s.state),
+            _ => self.config.flare.roundout_height_ft,
+        };
         SpatialSnapshot {
             runway,
             field_elevation_ft: self.field_elevation_ft(),
-            roundout_height_ft: self.config.flare.roundout_height_ft,
+            roundout_height_ft,
             flare_start_ft: self.config.flare.flare_start_ft,
             runway_clear_margin_ft: self.config.post_landing.runway_clear_margin_ft,
             overlay,
         }
+    }
+
+    pub(super) fn has_profile_type<T: GuidanceProfile + 'static>(&self) -> bool {
+        self.active_profiles.iter().any(|p| p.is::<T>())
     }
 
     pub fn has_profile(&self, name: &str) -> bool {
@@ -720,8 +748,27 @@ impl PilotCore {
     pub fn update(&mut self, raw_state: &DynamicsState, dt: f64) -> (AircraftState, ActuatorCommands) {
         self.measure_surface(raw_state);
         let state = estimate_aircraft_state(raw_state, &self.config, &self.runway_frame, self.field_elevation_ft(), dt);
-        let (guidance, metadata) = self.compose_guidance(&state, dt);
-        let commands = self.commands_from_guidance(&state, &guidance);
+        self.before_guidance(&state);
+        // A handoff changes the stack for the next tick, not this command.
+        let axes = self.control_axes();
+        let (mut guidance, metadata) = self.compose_guidance(&state, dt);
+        self.protect_guidance(&state, &mut guidance);
+        let mut commands = self.commands_from_guidance(&state, &guidance);
+        commands.restrict(
+            if self.supervisor.released {
+                AxisSet::NONE
+            } else {
+                axes
+            },
+            state.throttle_pos,
+        );
+        if !self.supervisor.capabilities.power && axes.contains(Axis::Speed) {
+            commands.throttle = 0.0;
+        }
+        if !commands.finite() {
+            self.take_over("non-finite control output");
+            commands.restrict(AxisSet::NONE, 0.0);
+        }
         // `metadata` is captured inside `compose_guidance` BEFORE any
         // hand-off displaces the reporting profile, so its `phase` stays
         // correct for this tick even when pattern_fly auto-released.
@@ -764,6 +811,7 @@ impl PilotCore {
             .position(|p| p.owns().contains(Axis::Speed));
         let snapshot = StatusSnapshot {
             t_sim: state.t_sim,
+            supervision: self.supervisor.clone(),
             active_profiles: self.list_profile_names(),
             phase,
             state: state.clone(),
@@ -1031,6 +1079,7 @@ impl PilotCore {
         let throttle_cmd = if parking_brake_set && state.on_ground { 0.0 } else { throttle_cmd };
 
         ActuatorCommands {
+            axes: crate::core::profiles::AxisSet::ALL,
             aileron: clamp(aileron, -1.0, 1.0),
             elevator: clamp(elevator, -1.0, 1.0),
             rudder: clamp(rudder, -1.0, 1.0),
@@ -1058,13 +1107,10 @@ const SLIP_CAPTURE_ERROR_FT: f64 = 60.0;
 
 /// Forward slip on a high approach: none within `SLIP_START_FT` of the
 /// glidepath, full (`SLIP_MAX`) by `SLIP_FULL_FT` above it, and taken out
-/// between `SLIP_OFF_AGL_FT` and `SLIP_GONE_AGL_FT` so it's gone before
-/// the roundout.
+/// before the roundout.
 const SLIP_START_FT: f64 = 80.0;
 const SLIP_FULL_FT: f64 = 250.0;
 const SLIP_MAX: f64 = 0.8;
-const SLIP_OFF_AGL_FT: f64 = 250.0;
-const SLIP_GONE_AGL_FT: f64 = 120.0;
 
 impl PilotCore {
     /// The slip to hold this tick: the profile's demand, else an automatic
@@ -1075,7 +1121,7 @@ impl PilotCore {
         if state.on_ground {
             return 0.0;
         }
-        let fade = ((state.alt_agl_ft - SLIP_GONE_AGL_FT) / (SLIP_OFF_AGL_FT - SLIP_GONE_AGL_FT)).clamp(0.0, 1.0);
+        let fade = crate::guidance::lateral::slip_fade(state.alt_agl_ft);
         if let Some(s) = guidance.slip {
             return s.clamp(-1.0, 1.0) * fade;
         }

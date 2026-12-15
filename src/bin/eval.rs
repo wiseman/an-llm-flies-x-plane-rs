@@ -90,6 +90,11 @@ struct Cli {
     #[arg(long, default_value_t = 1800.0)]
     max_sim_seconds: f64,
 
+    /// Pilot latency per incoming message: paused, measured (1x during
+    /// processing), or fixed simulated seconds before the response.
+    #[arg(long, default_value = "paused")]
+    latency: xplane_pilot::eval_runner::PilotLatency,
+
     /// Sim timestep.
     #[arg(long, default_value_t = 0.2)]
     dt: f64,
@@ -221,6 +226,7 @@ fn main() -> Result<()> {
         max_output_tokens: args.max_output_tokens,
         max_sim_seconds: args.max_sim_seconds,
         dt: args.dt,
+        latency: args.latency,
         heartbeat_interval_s: args.heartbeat_interval,
         output_dir: session_dir,
         session_stem,
@@ -271,6 +277,7 @@ fn run_scenario(
         max_output_tokens: args.max_output_tokens,
         max_sim_seconds: scenario.max_sim_s.unwrap_or(args.max_sim_seconds),
         dt: args.dt,
+        latency: args.latency,
         heartbeat_interval_s: args.heartbeat_interval,
         output_dir: session_dir,
         session_stem,
@@ -299,6 +306,7 @@ fn run_scenario(
 fn report(result: &xplane_pilot::eval_runner::EvalResult) -> Result<()> {
     println!("---");
     println!("outcome:         {:?}", result.outcome.source);
+    if let Some(p) = &result.summary_json { println!("replay:          {}", p.with_extension("html").display()); }
     println!("success:         {}", result.outcome.success);
     println!("summary:         {}", result.outcome.summary);
     println!("turns:           {}", result.turn_count);

@@ -17,6 +17,7 @@ messages:
     atc: "Skyhawk 2SP, Van Nuys Tower, extend downwind, I'll call your base, number two following a Cherokee on a four mile final."
   - when: {cond: past, target: {ref: runway, airport: KVNY, runway: 16R, part: threshold}}
     delay_s: 90
+    grant: base
     atc: "Skyhawk 2SP, turn base now, runway 16R cleared to land."
 max_sim_s: 1200
 checks:

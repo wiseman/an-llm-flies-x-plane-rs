@@ -21,7 +21,7 @@ of the pattern on downwind (left), and a glidepath tunnel on final (right).*
 ## Concept
 
 The model never writes elevator, aileron, rudder, or throttle directly. A 10 Hz
-deterministic control loop owns the actuators at all times. The LLM reads
+deterministic control loop writes only the engaged control axes. The LLM reads
 operator and ATC messages, reasons about the current situation, and in the air
 flies by writing *plans*: a few lines of Python in a pilot and controller
 vocabulary (`fly(code)`), such as "extend downwind, turn base at the 118,
@@ -41,6 +41,62 @@ X-Plane's own data files as the source of truth. That data is parsed into
 DuckDB-backed parquet views for airports, runways, comms, taxiways, parking
 spots, and airspaces, so the LLM can query real airport geometry instead of
 guessing runway numbers, frequencies, or taxi routes.
+
+## Supervised flight in the simulator
+
+The agent can inspect the aircraft, assess a proposed maneuver, submit a
+change and follow progress through status and events. A small supervisor
+inside `PilotCore` checks each plan against the current aircraft capabilities,
+pending obligations and authority revision. It has no background worker or
+second flight plan. Accepted profiles keep executing if the conversation
+stops. The simulator remains the only supported environment.
+
+- Run `cargo run --example observe` to read 30 samples from an already loaded
+  X-Plane flight without starting a model or sending controls.
+  `--backend xplane --engage-profile observe` runs the agent with read-only
+  aircraft capabilities. The default `idle` leaves axes unwritten until
+  engagement. Disengaging all profiles also stops flight-control writes.
+- **F12** in the live TUI revokes control for the session. The loop requests
+  release of simulator overrides before model shutdown and replay export.
+  This is a software control. It cannot guarantee that a disconnected
+  simulator receives the request. A stalled clock or link for over two
+  wall seconds while engaged also ends the session, including during a pause.
+- `get_status` includes `supervision`, the accepted plan, recent events,
+  mission goal and the agent's clearance note. Check the revision,
+  capabilities, pending decisions and intervention reason after a restart
+  or stale proposal. Print-only queries and previews leave authority unchanged.
+  Heading and track use true degrees. Height over the reference field and
+  local radio altitude are different observations.
+- A simulated clearance note grants no permission. Confirm a pending ATC gate
+  from the TUI with `/grant base` or use a scenario message with `grant: base`
+  as in [A1](evals/plan/A1-extend-downwind-call-base.yaml). The agent may then
+  submit `release("base")`. A grant belongs to one revision, expires after
+  30 simulated seconds and is consumed on use. An unresolved named gate
+  requests operator intervention after 180 simulated seconds. The simulator
+  timeout is a research parameter, independent of the aircraft's actual range.
+- Live departures through `fly` need a separate operator confirmation such
+  as `/grant takeoff:KVNY:16R`. To confirm one runway crossing on an
+  installed taxi route use `/grant cross:16R` followed by the agent's
+  `cross_runway` call. Each subsequent crossing needs a new confirmation,
+  even on the same runway. Leaving the runway under the aircraft at the
+  start of a taxi clears only that initial encounter. These are delegation checks. There is no automated
+  verification of what a controller said or complete enforcement of ATC rules.
+- In the simulated C172 with full guidance engaged in flight, loss of combustion
+  or nonpositive RPM for 0.5 simulated seconds invalidates powered plans and engages
+  `emergency_glide`. The agent has a 15-second decision reminder. The glide
+  continues without a site if no response arrives. This fallback requires
+  all three axes to be engaged. With partial authority the harness releases
+  control and requests operator intervention. A runway engagement
+  requires a bounded still-air trajectory forecast. The same profile flies
+  the forecast and actual maneuver, so both can share modeling errors.
+  Wind, terrain, and obstacle clearance remain outside the forecast.
+
+The [supervisor tests](tests/test_supervisor.rs) cover an absent agent,
+operator takeover, stale changes, limited aircraft capabilities, delivery
+failure, single-use permissions and runway reference changes. The tests
+exercise software behavior only. The monitor and fallback share the same
+process, sensors, clock and control software. There is no independent
+hardware protection or airworthiness assurance.
 
 ## Model evals
 
@@ -90,6 +146,47 @@ a simulated controller (Claude Haiku 5.5 via Claude Code by default;
 `--sim-atc-model` to change it) answer the pilot's radio calls. The sim
 runs at real time while a call waits for its answer, and the default turn
 budget rises from 100 to 120 to cover the readbacks.
+
+### Pilot latency and flight review
+
+The offline `eval` binary accepts `--latency` for both scripted scenarios and
+free-form missions. Flight runs as fast as possible between pilot messages,
+except while waiting for simulated ATC.
+
+| Value | What happens while the pilot works |
+| --- | --- |
+| `paused` (default) | The aircraft waits for the pilot. Use this to isolate planning and guidance. |
+| `measured` | The aircraft flies at 1× wall time while messages wait or the pilot processes them, including provider startup and tool calls. |
+| A number, e.g. `12` | After the worker receives each message, advance that many simulated seconds, rounded up to a whole tick, then pause for the response. All the tools in that response share one delay. |
+
+Run a single flight or compare all seven engine-out scenarios with Claude Code.
+
+```bash
+cargo run --release --bin eval -- --scenario evals/deadstick/DS5-downwind.yaml \
+  --pilot-llm-provider claude-code --pilot-llm-model claude-opus-5-5 --latency measured
+uv run scripts/eval/run_plan_scenarios.py --suite deadstick --provider claude-code \
+  --model claude-opus-5-5 --latency 12 -j 2
+```
+
+Open the generated `.html` file directly in a browser. Scrub the altitude
+and airspeed chart, select a radio or tool event, or use **Follow** for a
+closer look at the aircraft. Amber bands mark pilot message processing.
+The JSON summary's `pilot_turns` records start and end in simulation seconds
+and duration in wall seconds per incoming message, including heartbeats.
+A message may involve several model calls. The chart and log use simulation
+time, so multiple actions can share a timestamp. The replay embeds the log
+and flight data locally. Review the contents before sharing.
+
+Use `engine_out_at_s: 15` to fail the engine during a flight, as in
+[DS7](evals/deadstick/DS7-power-loss.yaml). Alternatively,
+`engine_out: true` starts the airplane airborne with zero RPM and keeps
+thrust at zero. The supervisor engages `emergency_glide` before the
+pilot receives the briefing, even if the sim is paused. The first status
+and replay frame both show the power loss. The sim has flat terrain.
+Completion below 3 kt can occur off the runway, so check the touchdown
+position and rollout. The `landed` check uses a window from 50 ft before
+the landing threshold to one third of runway length beyond it, within
+50 ft of the centerline. A long landing on pavement can fail that check.
 
 ## Getting the binary
 
@@ -178,7 +275,7 @@ Common flags:
 | `--airspace-txt-path <path>`                                  | Override the autodetected X-Plane 12 `airspace.txt`. Enables the heartbeat `airspace` awareness field.                                                                                                                                                                               |
 | `--heartbeat-interval <s>`                                    | Idle cadence for the LLM heartbeat pump (default 30 s). The pump also wakes on phase/profile events.                                                                                                                                                                                 |
 | `--no-heartbeat`, `--no-voice`, `--no-track`, `--no-log-file` | Disable individual subsystems.                                                                                                                                                                                                                                                       |
-| `--engage-profile pattern_fly`                                | Start with `pattern_fly` already engaged instead of idle holds.                                                                                                                                                                                                                      |
+| `--engage-profile pattern_fly`                                | Start with `pattern_fly` already engaged instead of leaving axes idle.                                                                                                                                                                                                                      |
 | `--pilot-mode normal\|realistic`                              | Pick the pilot persona at startup. `normal` (default) is the base prompt; `realistic` layers on real-world ATC phraseology, mandatory readbacks, stabilized-approach criteria, and procedural discipline. The mode can also be switched at runtime from the TUI with `/mode <name>`. |
 
 ### TUI
@@ -252,13 +349,14 @@ be set. Disable with `--no-voice` or by omitting the key.
 
 ### Outputs
 
-Every live run produces four timestamped artifacts in `output/`, sharing one
+Every live run produces five timestamped artifacts in `output/`, sharing one
 stem (`sim_pilot-YYYYMMDD-HHMMSS`):
 
 | File   | When written                                        | Contents                                                                                                                                                                |
 | ------ | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `.log` | Streamed live                                       | Full transcript (operator, ATC, LLM, radio, heartbeats, tool dispatch, system).                                                                                         |
 | `.csv` | Streamed live at 1 Hz, flushed per row (crash-safe) | Per-second fixes: wall time, t_sim, lat, lon, alt MSL/AGL, heading, track, IAS, GS, VS, phase, on-ground.                                                               |
+| `.html` | Written on clean shutdown | Self-contained flight review with ground track, flight instruments, guidance, radio, tool calls and pilot latency. |
 | `.kml` | Written on clean shutdown                           | Google-Earth `gx:Track` with absolute MSL altitudes — drag into Earth for 3D replay.                                                                                    |
 | `.txt` | Overwritten on every LLM API round                  | Latest pilot-LLM request + response JSON (in the selected provider's native shape) — useful for inspecting tool calls, reasoning, and prompt-cache stats between turns. |
 

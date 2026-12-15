@@ -13,7 +13,7 @@ use crate::config::{AirportConfig, ConfigBundle};
 use crate::core::mission_manager::PilotCore;
 use crate::llm::conversation::{IncomingMessage, IncomingSource};
 use crate::sim::xplane_bridge::{BootstrapSample, M_TO_FT};
-use crate::types::{AircraftState, FlightPhase, Runway};
+use crate::types::{FlightPhase, Runway};
 
 /// A trivial monotonic clock abstraction so tests can advance virtual time.
 pub trait Clock: Send + Sync {
@@ -302,7 +302,7 @@ impl HeartbeatPump {
                     }
                 }
                 st.last_heartbeat_s = now;
-                // The status rides along at delivery (`coalesce_queued`),
+                // The status rides along at delivery (`with_status`),
                 // so it's fresh however long the heartbeat waited.
                 let _ = self.input_queue.send(IncomingMessage::heartbeat(reason));
             }
@@ -347,8 +347,8 @@ fn describe_change(
     let mut parts: Vec<String> = Vec::new();
     if old_phase != new_phase {
         let (old, new) = (phase_name(old_phase), phase_name(new_phase));
-        if new_phase == Some(FlightPhase::GoAround) && go_around_reason.is_some() {
-            parts.push(format!("phase changed: {} -> {} ({})", old, new, go_around_reason.unwrap()));
+        if let (Some(FlightPhase::GoAround), Some(reason)) = (new_phase, go_around_reason) {
+            parts.push(format!("phase changed: {old} -> {new} ({reason})"));
         } else {
             parts.push(format!("phase changed: {} -> {}", old, new));
         }
@@ -486,6 +486,10 @@ pub fn run_live_xplane(base_config: ConfigBundle, runtime: LiveRunConfig) -> Res
     };
     // A demo starts its own flight, and the sample it waits for is the
     // bootstrap sample.
+    anyhow::ensure!(
+        !runtime.engage_profile.eq_ignore_ascii_case("observe") || demo.is_none(),
+        "observation mode cannot run scripted demo commands"
+    );
     let mut started = None;
     if let Some((_, script)) = demo.as_ref().filter(|(d, _)| d.init_flight) {
         let dir = runtime
@@ -521,6 +525,12 @@ pub fn run_live_xplane(base_config: ConfigBundle, runtime: LiveRunConfig) -> Res
     let tool_bridge: Arc<dyn ToolBridge> = bridge.clone();
 
     let pilot_arc = Arc::new(PLMutex::new(PilotCore::new(live_config.clone())));
+    pilot_arc.lock().supervisor.confirm_departures = true;
+    // Even the initial mode must be based on an actual observation.
+    let initial = bridge.read_state()?;
+    pilot_arc
+        .lock()
+        .update(&initial, 1. / runtime.control_hz.max(1.));
     engage_startup_profile(&pilot_arc, &live_config, &runtime.engage_profile)?;
     // A demo hands over in the air with the autopilot holding heading,
     // altitude and speed, as an airborne eval does.
@@ -548,10 +558,13 @@ pub fn run_live_xplane(base_config: ConfigBundle, runtime: LiveRunConfig) -> Res
         .map(|p| FileLog::new(p).map(Arc::new))
         .transpose()
         .context("opening file log")?;
-    let bus = match file_log {
+    let mut bus = match file_log {
         Some(f) => SimBus::with_file_log(!runtime.interactive, f),
         None => SimBus::new(!runtime.interactive),
     };
+    if runtime.track_paths.is_some() {
+        bus.replay = Some(Arc::new(crate::replay::Recorder::default()));
+    }
     if let Some(p) = &runtime.log_file_path {
         bus.push_log_kind(LogKind::System, format!("log_file={}", p.display()));
     }
@@ -692,6 +705,7 @@ pub fn run_live_xplane(base_config: ConfigBundle, runtime: LiveRunConfig) -> Res
     });
 
     let tool_ctx = Arc::new(ToolContext {
+        observed_revision: Default::default(),
         pilot: pilot_arc.clone(),
         bridge: Some(tool_bridge),
         config: Arc::new(PLMutex::new(live_config.clone())),
@@ -901,9 +915,10 @@ pub fn run_live_xplane(base_config: ConfigBundle, runtime: LiveRunConfig) -> Res
         control_stop.store(true, Ordering::Release);
         llm_stop.store(true, Ordering::Release);
         let _ = control_thread.join();
+        pilot_arc.lock().take_over("shutdown");
+        bridge.close();
         let _ = llm_thread.join();
         finalize_track(&track_recorder, &runtime, &bus);
-        bridge.close();
         bus.close();
         tui_result?;
     } else {
@@ -934,9 +949,10 @@ pub fn run_live_xplane(base_config: ConfigBundle, runtime: LiveRunConfig) -> Res
             demo_director.take(),
         );
         llm_stop.store(true, Ordering::Release);
+        pilot_arc.lock().take_over("shutdown");
+        bridge.close();
         let _ = llm_thread.join();
         finalize_track(&track_recorder, &runtime, &bus);
-        bridge.close();
         bus.close();
     }
     Ok(())
@@ -951,10 +967,16 @@ fn finalize_track(
     runtime: &LiveRunConfig,
     bus: &SimBus,
 ) {
-    let Some(rec) = recorder else { return };
     let Some((_, kml_path)) = &runtime.track_paths else {
         return;
     };
+    if let Some(replay) = &bus.replay {
+        let meta = serde_json::json!({"session_stem":runtime.session_stem, "llm_model":runtime.llm_model, "latency":"X-Plane"});
+        if let Err(e) = replay.write(&kml_path.with_extension("html"), &meta) {
+            bus.push_log_kind(LogKind::Error, format!("flight replay: {e:#}"));
+        }
+    }
+    let Some(rec) = recorder else { return };
     let guard = rec.lock();
     match guard.write_kml(kml_path, &runtime.session_stem) {
         Ok(_) => bus.push_log_kind(
@@ -979,6 +1001,16 @@ fn run_control_loop(
     track_recorder: Option<Arc<PLMutex<crate::track::TrackRecorder>>>,
     mut demo: Option<DemoDirector>,
 ) {
+    // Runs even while unwinding. Never wait on the LLM or recorder to release.
+    struct Release<'a>(&'a XPlaneWebBridge, &'a AtomicBool);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::Release);
+            let _ = self.0.release();
+        }
+    }
+    let _release = Release(&bridge, &stop);
+    let mut last_progress = Instant::now();
     let mut last_state_time_s: Option<f64> = None;
     let target_period = Duration::from_secs_f64(1.0 / runtime.control_hz.max(1.0));
     let mut next_status_s = Instant::now() + Duration::from_secs_f64(runtime.status_interval_s);
@@ -990,6 +1022,17 @@ fn run_control_loop(
     let mut read_errors: Option<(String, usize, Instant)> = None;
     while !stop.load(Ordering::Acquire) {
         let loop_start = Instant::now();
+        if last_progress.elapsed() > Duration::from_secs(2)
+            && (!pilot.lock().control_axes().is_empty() || read_errors.is_some())
+        {
+            pilot.lock().take_over("telemetry stalled or simulation paused for >2s");
+        }
+        if pilot.lock().supervisor.released {
+            let result = bridge.release();
+            let reason = pilot.lock().supervisor.intervention.clone();
+            bus.push_log_kind(LogKind::System,format!("authority revoked ({reason:?}), simulator override release request: {result:?}"));
+            break;
+        }
         let raw_state = match bridge.read_state() {
             Ok(s) => {
                 if let Some((e, n, since)) = read_errors.take() {
@@ -1020,26 +1063,65 @@ fn run_control_loop(
         // hasn't moved, so leave the controls alone. Updating on a frozen
         // state winds the controllers up.
         let frozen = last_state_time_s == Some(raw_state.time_s);
+        if !frozen {
+            last_progress = Instant::now();
+        }
+        if last_state_time_s.is_some_and(|prev| raw_state.time_s < prev) {
+            pilot.lock().take_over("sim clock went backwards");
+            continue;
+        }
         last_state_time_s = Some(raw_state.time_s);
-        let (commands, sample) = {
+        let sample = {
+            // Keep the revision stable until delivery. update consumes discrete
+            // flap and brake requests, so dropping a stale packet here would
+            // lose the only copy of a setting change.
             let mut p = pilot.lock();
-            let commands = (!frozen).then(|| {
-                let result = std::panic::AssertUnwindSafe(|| p.update(&raw_state, dt));
-                result().1
-            });
+            if stop.load(Ordering::Acquire) || p.supervisor.released {
+                break;
+            }
+            if !frozen {
+                use crate::sim::datarefs::{ENGINE_BURNING_FUEL, ENGINE_RPM};
+                // read_state requires both subscribed values for the C172.
+                if let (Some(rpm), Some(burning)) = (
+                    bridge.get_dataref_value(ENGINE_RPM.name),
+                    bridge.get_dataref_value(ENGINE_BURNING_FUEL.name),
+                ) {
+                    p.observe_engine(rpm, burning >= 0.5, raw_state.time_s, raw_state.on_ground);
+                }
+                p.supervisor.last_delivery = Some(bridge.delivery());
+                let commands = p.update(&raw_state, dt).1;
+                let revision = p.supervisor.revision;
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Err(e) = p.deliver(bridge.as_ref(), revision, &commands) {
+                    // `deliver` has already taken over and relinquished.
+                    drop(p);
+                    bus.push_log_kind(
+                        LogKind::Error,
+                        format!("[bridge] write failed, control released: {e}"),
+                    );
+                    break;
+                }
+                if p.supervisor.released {
+                    continue;
+                }
+                // Never blocks: a busy recorder drops the frame.
+                if let (Some(rec), Some(snapshot)) = (&bus.replay, &p.latest_snapshot) {
+                    rec.try_sample(&raw_state, snapshot, &p.runway_frame);
+                }
+            } else {
+                // A tool may disengage one or more axes during a pause.
+                if let Err(e) = bridge.release_unowned(p.control_axes()) {
+                    p.take_over(&format!("release failed: {e}"));
+                    continue;
+                }
+            }
             let sample = demo.as_ref().and(p.latest_snapshot.as_ref()).map(|snap| {
                 crate::eval_scenario::Sample::from_state(&snap.state, snap.phase, raw_state.time_s)
             });
-            (commands, sample)
+            sample
         };
-        if let Some(commands) = commands {
-            if let Err(e) = bridge.write_commands(&commands) {
-                bus.push_log_kind(
-                    LogKind::Error,
-                    format!("[bridge] write error: {}", e),
-                );
-            }
-        }
         if let (Some(d), Some(sample)) = (demo.as_mut(), sample) {
             d.tick(&sample, if frozen { 0.0 } else { dt });
         }
@@ -1113,6 +1195,10 @@ fn engage_startup_profile(
     name: &str,
 ) -> Result<()> {
     match name.to_ascii_lowercase().as_str() {
+        "observe" => {
+            pilot.lock().supervisor.capabilities=crate::core::supervisor::Capabilities::OBSERVE;
+            Ok(())
+        }
         "idle" => Ok(()),
         "pattern_fly" => {
             let rf = pilot.lock().runway_frame.clone();
@@ -1122,10 +1208,8 @@ fn engage_startup_profile(
             Ok(())
         }
         "dead_stick" | "dead_stick_landing" => {
-            // engage runs before the first update tick, so seed
-            // decide_entry_phase with a synthetic state — entry phase
-            // resolves to Descent for any reasonable air-start.
-            let state = AircraftState::synthetic_default();
+            let state = pilot.lock().latest_snapshot.as_ref().context("missing initial observation")?.state.clone();
+            anyhow::ensure!(!state.on_ground,"dead-stick startup requires an airborne observation");
             let rf = pilot.lock().runway_frame.clone();
             pilot
                 .lock()
@@ -1137,7 +1221,7 @@ fn engage_startup_profile(
             Ok(())
         }
         other => Err(anyhow::anyhow!(
-            "Unknown --engage-profile value {:?}; expected one of: idle, pattern_fly, dead_stick",
+            "Unknown --engage-profile value {:?}; expected one of: observe, idle, pattern_fly, dead_stick",
             other
         )),
     }
