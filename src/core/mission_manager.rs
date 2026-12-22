@@ -676,6 +676,18 @@ impl PilotCore {
         Ok(added)
     }
 
+    /// Take over from the aircraft's own autopilot without stale integrators.
+    pub fn sync_to_aircraft(&mut self, state: &AircraftState) {
+        for profile in &mut self.active_profiles {
+            profile.sync_to_aircraft(state);
+        }
+        // Treat the next tick as a mode change, which resets the controllers
+        // that mode uses.
+        self.last_lateral_mode = None;
+        self.last_vertical_mode = None;
+        self.last_tecs_phase = None;
+    }
+
     /// The first active profile whose concrete type is `T`.
     pub fn profile_mut<T: GuidanceProfile + 'static>(&mut self) -> Option<&mut T> {
         self.active_profiles
@@ -1030,7 +1042,13 @@ impl PilotCore {
                     let (alt, limit) = self.glidepath_targets_slipping(state, gp, throttle_limit, slipping);
                     (alt, limit, on_path)
                 }
-                _ => (guidance.target_altitude_ft.unwrap_or(state.alt_msl_ft), throttle_limit, false),
+                // Radio guidance supplies the local path altitude directly
+                // from the glideslope needle, without a geometric glidepath.
+                _ => (
+                    guidance.target_altitude_ft.unwrap_or(state.alt_msl_ft),
+                    throttle_limit,
+                    guidance.vertical_mode == VerticalMode::GlidepathTrack && guidance.target_altitude_ft.is_some(),
+                ),
             };
             self.tecs.update(
                 tecs_phase,
@@ -1086,7 +1104,9 @@ impl PilotCore {
             slip,
             throttle: clamp(throttle_cmd, 0.0, 1.0),
             flaps: self.flaps.take_unsent(),
-            gear_down: Some(true),
+            // Down unless a profile asks for it up. Most guidance, landings
+            // included, doesn't mention the gear.
+            gear_down: Some(guidance.gear_down.unwrap_or(true)),
             brakes,
             pivot_brake: clamp(pivot_brake, -1.0, 1.0),
             parking_brake: self.parking_brake.take_unsent(),

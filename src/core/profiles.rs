@@ -256,6 +256,10 @@ pub trait GuidanceProfile: Send + AsAny {
         None
     }
 
+    /// Something else, such as the aircraft's own autopilot, has been flying.
+    /// Drop controller history and start from the present state.
+    fn sync_to_aircraft(&mut self, _state: &AircraftState) {}
+
     /// Notable moments since the last call ("report due: 3 miles",
     /// "constraint c1 not met"). `PilotCore` drains these every tick into
     /// its event log, and the heartbeat pump wakes the LLM on new ones.

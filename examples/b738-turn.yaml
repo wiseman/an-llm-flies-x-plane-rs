@@ -1,0 +1,9 @@
+# Air start west of Long Beach. X-Plane takes a true speed for the
+# spawn, with the indicated speed settling closer to 230 kt.
+id: b738-turn
+airport: KLGB
+start:
+  airborne: {runway: "30", along_ft: 0, right_ft: -80000, alt_msl_ft: 6500, heading_deg: 225, ias_kt: 250}
+xplane:
+  aircraft: Aircraft/Laminar Research/Boeing 737-800/b738.acf
+  time_in_24_hours: 14

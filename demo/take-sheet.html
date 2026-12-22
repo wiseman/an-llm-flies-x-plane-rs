@@ -49,7 +49,7 @@ swift scripts/demo/audio_device.swift output HyperX</span></li>
       <li>Start X-Plane 12, then size its window to the left half (16:9):
         <span class="cmd">swift scripts/demo/xplane_window.swift 0 30 2456 1410</span></li>
       <li>Open the take terminal and drag it to the right half:
-        <span class="cmd">open -na Ghostty.app --args --window-save-state=never --title="sim-pilot take" --font-size=20 --working-directory=$HOME/src/an-llm-flies-x-plane-plan</span></li>
+        <span class="cmd">open -na Ghostty.app --args --window-save-state=never --title="sim-pilot take" --font-size=20 --working-directory=$HOME/src/an-llm-flies-x-plane</span></li>
       <li>Start OBS, then build the scenes and audio (run it again after restarting X-Plane or the terminal):
         <span class="cmd">uv run scripts/demo/obs_setup.py --terminal "sim-pilot take"</span>
         <span class="note">Scenes: Cockpit + Terminal, Terminal + Cockpit, Cockpit, Terminal. Your mic is on track 2, desktop audio on track 3.</span></li>

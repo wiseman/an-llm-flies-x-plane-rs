@@ -871,6 +871,14 @@ pub struct RunwayEnd {
 }
 
 impl RunwayEnd {
+    /// A world frame anchored at this end's pavement threshold.
+    pub fn georef(&self) -> crate::sim::xplane_bridge::GeoReference {
+        crate::sim::xplane_bridge::GeoReference {
+            threshold_lat_deg: self.threshold_lat_deg,
+            threshold_lon_deg: self.threshold_lon_deg,
+        }
+    }
+
     /// This end as the pilot's runway, its frame anchored at `threshold_ft`
     /// (the pavement end, in the world frame).
     pub fn runway(&self, ident: &str, threshold_ft: Vec2, side: TrafficSide) -> Runway {

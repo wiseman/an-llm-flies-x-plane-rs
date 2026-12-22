@@ -1,0 +1,8 @@
+# X-Plane 12 C172, slightly right of the Long Beach 30 localizer and
+# below the glideslope. Used by xplane_ils, not a complete demo script.
+id: klgb-ils
+airport: KLGB
+start:
+  airborne: {runway: "30", along_ft: -17500, right_ft: 430, alt_msl_ft: 925, heading_deg: 314.865, ias_kt: 80}
+xplane:
+  time_in_24_hours: 14

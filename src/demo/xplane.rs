@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, ensure, Result};
 use crossbeam_channel::{unbounded, Sender};
 use serde_json::{json, Value};
 
@@ -20,8 +20,8 @@ use crate::eval_scenario::Start;
 use crate::guidance::runway_geometry::RunwayFrame;
 use crate::llm::tools::{open_apt_dat_parquet, query_runway_end, RunwayEnd, ToolBridge};
 use crate::sim::xplane_bridge::{
-    activate_command_id, air_start_data, command_id, geodetic_offset_ft, latlon_from_offset_ft, post_flight_init,
-    probe_bootstrap_sample, BootstrapSample, GeoReference, C172_PATH,
+    activate_command_id, air_start_data, await_start, command_id, geodetic_offset_ft, latlon_from_offset_ft,
+    post_flight_init, BootstrapSample, GeoReference, C172_PATH,
 };
 use crate::types::{Vec2, KT_TO_FPS, M_TO_FT, NM_TO_FT};
 
@@ -48,7 +48,7 @@ pub fn start_fix(script: &DemoScript, apt_dat_cache_dir: &Path, pattern_agl_ft: 
         &apt_dat_cache_dir.join(COMMS_FILE),
     )?;
     let end = query_runway_end(&conn, &script.airport, &a.runway)?;
-    let anchor = GeoReference { threshold_lat_deg: end.threshold_lat_deg, threshold_lon_deg: end.threshold_lon_deg };
+    let anchor = end.georef();
     let frame = RunwayFrame::new(end.runway(&a.runway, Vec2::ZERO, a.side()));
     let (lat_deg, lon_deg) = latlon_from_offset_ft(frame.to_world_frame(Vec2::new(a.along_ft, a.right_ft)), anchor);
     let alt_msl_ft = a.start_alt_msl_ft(end.elevation_ft, pattern_agl_ft);
@@ -83,24 +83,33 @@ pub fn flight_init_body(script: &DemoScript, fix: &StartFix) -> Value {
 /// Start the flight and wait until X-Plane has the aircraft in the air
 /// near the start (it takes a few seconds to load).
 pub fn init_flight(host: &str, port: u16, script: &DemoScript, fix: &StartFix) -> Result<BootstrapSample> {
+    init_flight_with(host, port, script, fix, |d| {
+        thread::sleep(d);
+        Ok(())
+    })
+}
+
+/// `init_flight` with the caller's `wait`, which can cancel it (see
+/// `await_start`).
+pub fn init_flight_with(
+    host: &str,
+    port: u16,
+    script: &DemoScript,
+    fix: &StartFix,
+    wait: impl Fn(Duration) -> Result<()>,
+) -> Result<BootstrapSample> {
     post_flight_init(host, port, &flight_init_body(script, fix))?;
     let target = GeoReference { threshold_lat_deg: fix.lat_deg, threshold_lon_deg: fix.lon_deg };
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut last = String::from("no sample");
-    while Instant::now() < deadline {
-        thread::sleep(Duration::from_secs(1));
-        match probe_bootstrap_sample(host, port, 5) {
-            Ok(s) => {
-                let off = geodetic_offset_ft(s.posi.lat_deg, s.posi.lon_deg, target).length();
-                if !s.on_ground && off < 0.3 * NM_TO_FT {
-                    return Ok(s);
-                }
-                last = format!("{:.2} nm from the start, on ground {}", off / NM_TO_FT, s.on_ground);
-            }
-            Err(e) => last = e.to_string(),
-        }
-    }
-    Err(anyhow!("X-Plane didn't put the aircraft at the start within 90 s ({last})"))
+    await_start(host, port, 90, wait, |s| {
+        let off = geodetic_offset_ft(s.posi.lat_deg, s.posi.lon_deg, target).length();
+        ensure!(
+            !s.on_ground && off < 0.3 * NM_TO_FT,
+            "{:.2} nm from the start, on ground {}",
+            off / NM_TO_FT,
+            s.on_ground
+        );
+        Ok(())
+    })
 }
 
 enum XpWork {

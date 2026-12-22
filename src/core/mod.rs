@@ -1,5 +1,7 @@
 pub mod aircraft;
+pub mod b738_hold;
 pub mod dead_stick_profile;
+pub mod ils_profile;
 pub mod landing_rollout;
 pub mod mission_manager;
 pub mod mode_manager;

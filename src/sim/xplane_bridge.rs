@@ -224,19 +224,38 @@ pub fn fetch_dataref_value(host: &str, port: u16, id: i64, timeout_secs: u64) ->
     Ok(payload.get("data").cloned().unwrap_or(Value::Null))
 }
 
-fn fetch_tailnum_by_id(host: &str, port: u16, id: i64, timeout_secs: u64) -> Result<Option<String>> {
+/// Set dataref `id`. The JSON type of `value` is sent as is.
+pub fn write_dataref_value(
+    host: &str,
+    port: u16,
+    id: i64,
+    value: impl serde::Serialize,
+    timeout_secs: u64,
+) -> Result<()> {
+    ureq::patch(&format!("{}/datarefs/{}/value", rest_base(host, port), id))
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .send_json(json!({ "data": value }))?;
+    Ok(())
+}
+
+/// Read byte-array dataref `id`.
+pub fn fetch_dataref_bytes(host: &str, port: u16, id: i64, timeout_secs: u64) -> Result<Vec<u8>> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let raw = fetch_dataref_value(host, port, id, timeout_secs)?;
     // X-Plane web API v3 returns byte-array (`value_type:"data"`)
     // datarefs as a base64-encoded string. Older revs / some forks
     // returned a raw integer array, so accept that shape too.
-    let bytes: Vec<u8> = if let Some(s) = raw.as_str() {
-        STANDARD.decode(s).context("base64-decoding tail dataref value")?
+    if let Some(s) = raw.as_str() {
+        STANDARD.decode(s).context("base64-decoding dataref value")
     } else if let Some(arr) = raw.as_array() {
-        arr.iter().map_while(|v| v.as_u64().map(|n| n as u8)).collect()
+        Ok(arr.iter().map_while(|v| v.as_u64().map(|n| n as u8)).collect())
     } else {
-        bail!("unexpected tail-dataref value shape: {raw}");
-    };
+        bail!("unexpected byte-dataref value shape: {raw}");
+    }
+}
+
+fn fetch_tailnum_by_id(host: &str, port: u16, id: i64, timeout_secs: u64) -> Result<Option<String>> {
+    let bytes = fetch_dataref_bytes(host, port, id, timeout_secs)?;
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
     let text = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
     if text.is_empty() { Ok(None) } else { Ok(Some(text)) }
@@ -284,6 +303,8 @@ pub fn post_air_start(
 
 /// X-Plane 12's default Cessna 172.
 pub const C172_PATH: &str = "Aircraft/Laminar Research/Cessna 172 SP/Cessna_172SP.acf";
+/// X-Plane 12's default Boeing 737-800.
+pub const B738_PATH: &str = "Aircraft/Laminar Research/Boeing 737-800/b738.acf";
 
 /// The `data` of a flight-init request for an air start, engine running.
 pub fn air_start_data(
@@ -319,6 +340,28 @@ pub fn post_flight_init(host: &str, port: u16, body: &serde_json::Value) -> Resu
         }
         Err(e) => bail!("X-Plane flight POST failed: {e}"),
     }
+}
+
+/// After a flight init, check the aircraft once a second until `ready`
+/// accepts it. `wait` sleeps between checks and can end the wait early with
+/// an error.
+pub fn await_start(
+    host: &str,
+    port: u16,
+    limit_s: u64,
+    wait: impl Fn(std::time::Duration) -> Result<()>,
+    ready: impl Fn(&BootstrapSample) -> Result<()>,
+) -> Result<BootstrapSample> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(limit_s);
+    let mut last = String::from("no sample");
+    while std::time::Instant::now() < deadline {
+        wait(std::time::Duration::from_secs(1))?;
+        match probe_bootstrap_sample(host, port, 5).and_then(|s| ready(&s).map(|()| s)) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    bail!("X-Plane didn't put the aircraft at the start within {limit_s} s ({last})")
 }
 
 /// Resolve a named X-Plane command and fire it once.
@@ -360,18 +403,29 @@ pub fn activate_command_id(host: &str, port: u16, id: i64, duration_s: f64) -> R
 /// the same message may be the only notification of a change.
 fn merge_datarefs(
     cache: &mut HashMap<&'static str, f64>,
+    arrays: &mut HashMap<&'static str, Vec<f64>>,
     names: &HashMap<String, &'static str>,
     data: &serde_json::Map<String, Value>,
 ) -> Result<()> {
     let mut result = Ok(());
     for (id, raw) in data {
         let Some(&name) = names.get(id) else { continue };
-        match checked_scalar(raw) {
+        // Only opted-in instruments need all elements. The normal
+        // single-engine feed continues to use just its scalar reading.
+        let reading = match (arrays.get_mut(name), raw.as_array()) {
+            (Some(values), Some(items)) => items.iter().map(checked_scalar).collect::<Result<_>>().and_then(|all| {
+                *values = all;
+                values.first().copied().context("empty dataref array")
+            }),
+            _ => checked_scalar(raw),
+        };
+        match reading {
             Ok(value) => {
                 cache.insert(name, value);
             }
             Err(e) => {
                 cache.remove(name);
+                if let Some(values) = arrays.get_mut(name) { values.clear(); }
                 if result.is_ok() {
                     result = Err(e.context(format!("invalid sample for {name}")));
                 }
@@ -389,6 +443,7 @@ pub struct XPlaneWebBridge {
     command_ids: Arc<Mutex<HashMap<String, i64>>>,
     read_names: HashMap<String, &'static str>,
     cached_values: Mutex<HashMap<&'static str, f64>>,
+    arrays: Mutex<HashMap<&'static str, Vec<f64>>>,
     overrides: Mutex<(bool, bool)>,
     delivery: Mutex<Delivery>,
     req_id: Arc<Mutex<i64>>,
@@ -398,9 +453,22 @@ pub struct XPlaneWebBridge {
 
 impl XPlaneWebBridge {
     pub fn new(georef: GeoReference, host: &str, port: u16, timeout_secs: u64) -> Result<Self> {
+        Self::with_extra_state(georef, host, port, timeout_secs, &[])
+    }
+
+    /// Subscribe to additional instruments on the same stream as the aircraft.
+    /// Read them with get_dataref_value after each read_state.
+    pub fn with_extra_state(
+        georef: GeoReference,
+        host: &str,
+        port: u16,
+        timeout_secs: u64,
+        extra: &[DatarefSpec],
+    ) -> Result<Self> {
         check_capabilities(host, port, timeout_secs)?;
+        let state: Vec<_> = STATE_DATAREFS.iter().chain(extra).copied().collect();
         let mut specs_vec: Vec<DatarefSpec> = Vec::new();
-        for s in STATE_DATAREFS
+        for s in state
             .iter()
             .chain(COMMAND_DATAREFS.iter())
             .chain(RESOLVE_ONLY_DATAREFS.iter())
@@ -411,7 +479,7 @@ impl XPlaneWebBridge {
         }
         let resolved = resolve_dataref_ids(host, port, &specs_vec, timeout_secs)?;
         let mut read_ids = HashMap::new();
-        for s in STATE_DATAREFS {
+        for s in &state {
             read_ids.insert(s.name.to_string(), resolved[s.name]);
         }
         let mut command_ids = HashMap::new();
@@ -448,18 +516,19 @@ impl XPlaneWebBridge {
             port,
             read_ids: Arc::new(Mutex::new(read_ids)),
             command_ids: Arc::new(Mutex::new(command_ids)),
-            read_names: STATE_DATAREFS
+            read_names: state
                 .iter()
                 .map(|s| (resolved[s.name].to_string(), s.name))
                 .collect(),
             cached_values: Mutex::default(),
+            arrays: Mutex::new(extra.iter().filter(|s| s.index.is_none()).map(|s| (s.name, Vec::new())).collect()),
             overrides: Default::default(),
             delivery: Default::default(),
             req_id: Arc::new(Mutex::new(0)),
             ws: Arc::new(Mutex::new(ws)),
             tail_number,
         };
-        bridge.subscribe_state()?;
+        bridge.subscribe_state(&state)?;
         bridge.wait_for_initial_snapshot(timeout_secs)?;
         Ok(bridge)
     }
@@ -487,9 +556,9 @@ impl XPlaneWebBridge {
         Ok(())
     }
 
-    fn subscribe_state(&self) -> Result<()> {
+    fn subscribe_state(&self, state: &[DatarefSpec]) -> Result<()> {
         let read_ids = self.read_ids.lock().unwrap();
-        let datarefs: Vec<Value> = STATE_DATAREFS
+        let datarefs: Vec<Value> = state
             .iter()
             .map(|s| {
                 let mut entry = json!({ "id": read_ids[s.name] });
@@ -510,7 +579,7 @@ impl XPlaneWebBridge {
     fn wait_for_initial_snapshot(&self, timeout_secs: u64) -> Result<()> {
         use std::time::{Duration, Instant};
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-        let needed: std::collections::BTreeSet<_> = STATE_DATAREFS.iter().map(|s| s.name).collect();
+        let needed: std::collections::BTreeSet<_> = self.read_names.values().copied().collect();
         loop {
             if Instant::now() >= deadline {
                 let missing: Vec<_> = {
@@ -574,7 +643,12 @@ impl XPlaneWebBridge {
         match msg_type {
             "dataref_update_values" => {
                 let data = value["data"].as_object().context("missing dataref update map")?;
-                merge_datarefs(&mut self.cached_values.lock().unwrap(), &self.read_names, data)?;
+                merge_datarefs(
+                    &mut self.cached_values.lock().unwrap(),
+                    &mut self.arrays.lock().unwrap(),
+                    &self.read_names,
+                    data,
+                )?;
             }
             "result" => {
                 let success = value.get("success").and_then(|v| v.as_bool()) == Some(true);
@@ -663,6 +737,11 @@ impl XPlaneWebBridge {
         self.write_dataref_values(&updates)?;
         *held = next;
         Ok(())
+    }
+
+    /// For full-array subscriptions such as per-engine N1.
+    pub fn get_dataref_array(&self, name: &str) -> Option<Vec<f64>> {
+        self.arrays.lock().unwrap().get(name).filter(|a| !a.is_empty()).cloned()
     }
 
     pub fn get_dataref_value(&self, name: &str) -> Option<f64> {
@@ -840,6 +919,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_array_preserves_both_engines_and_invalidates_a_bad_update() {
+        let names = HashMap::from([("1".into(), "n1"), ("2".into(), "roll")]);
+        let mut cache = HashMap::new();
+        let mut arrays = HashMap::from([("n1", Vec::new())]);
+        let delta = json!({"1": [64.0, 71.0]});
+        merge_datarefs(&mut cache, &mut arrays, &names, delta.as_object().unwrap()).unwrap();
+        assert_eq!(arrays["n1"], [64., 71.]);
+        assert_eq!(cache["n1"], 64.);
+        let bad = json!({"1": [62., null], "2": 8.});
+        assert!(merge_datarefs(&mut cache, &mut arrays, &names, bad.as_object().unwrap()).is_err());
+        assert!(arrays["n1"].is_empty());
+        assert_eq!(cache, HashMap::from([("roll", 8.)]));
+    }
+
+    #[test]
     fn bad_sample_does_not_hide_other_changes_in_a_delta() {
         let names = HashMap::from([
             ("1".into(), "pitch"),
@@ -848,12 +942,12 @@ mod tests {
         ]);
         let mut cache = HashMap::from([("pitch", 2.), ("burning", 1.), ("roll", 3.)]);
         let delta = json!({"1": null, "2": [false], "3": []});
-        assert!(merge_datarefs(&mut cache, &names, delta.as_object().unwrap()).is_err());
+        assert!(merge_datarefs(&mut cache, &mut HashMap::new(), &names, delta.as_object().unwrap()).is_err());
         assert_eq!(cache, HashMap::from([("burning", 0.)]));
 
         // The recovered sensors change again, but combustion stays off.
         let recovery = json!({"1": 4., "3": 5.});
-        merge_datarefs(&mut cache, &names, recovery.as_object().unwrap()).unwrap();
+        merge_datarefs(&mut cache, &mut HashMap::new(), &names, recovery.as_object().unwrap()).unwrap();
         assert_eq!(
             cache,
             HashMap::from([("pitch", 4.), ("burning", 0.), ("roll", 5.)])
